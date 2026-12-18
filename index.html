@@ -8,8 +8,8 @@
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
 
-  <!-- PeerJS CDN for Zero-Config Cross-Device P2P Friends Room -->
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <!-- MQTT.js over Secure WebSockets (WSS) for 100% Reliable Cross-Device Mobile Sync -->
+  <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 
   <!-- Broadcast Typography: Inter + Rajdhani + Oswald -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -235,6 +235,19 @@
       animation: paddleGlow 2s ease-in-out infinite;
     }
 
+    /* Live Floating Reaction Animation */
+    @keyframes reactionFloat {
+      0% { transform: translateY(0) scale(0.7); opacity: 0; }
+      15% { transform: translateY(-24px) scale(1.15); opacity: 1; }
+      80% { opacity: 1; }
+      100% { transform: translateY(-240px) scale(0.95); opacity: 0; }
+    }
+    .reaction-bubble {
+      position: absolute;
+      bottom: 72px;
+      animation: reactionFloat 2.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+
     /* Confetti Canvas */
     #confettiCanvas {
       position: fixed;
@@ -253,6 +266,7 @@
   <div class="stadium-grid"></div>
   <div id="particlesContainer" aria-hidden="true"></div>
   <canvas id="confettiCanvas"></canvas>
+  <div id="reactionStage" class="fixed inset-0 pointer-events-none z-[110] overflow-hidden" aria-hidden="true"></div>
 
   <!-- Main Application Mount -->
   <div id="appRoot" class="relative z-10 min-h-screen flex flex-col"></div>
@@ -840,16 +854,29 @@
     // ---------------------------
     // 7. GLOBAL APPLICATION STATE
     // ---------------------------
-    const CLIENT_ID = 'mgr_' + Math.random().toString(36).slice(2, 10);
+    const CLIENT_ID = (() => {
+      try {
+        let saved = sessionStorage.getItem('pka_client_id');
+        if (!saved) {
+          saved = 'mgr_' + Math.random().toString(36).slice(2, 10);
+          sessionStorage.setItem('pka_client_id', saved);
+        }
+        return saved;
+      } catch (e) {
+        return 'mgr_' + Math.random().toString(36).slice(2, 10);
+      }
+    })();
 
     // Local UI state (per browser client)
     const LocalUI = {
       screen: 'landing',     // 'landing' | 'lobby' | 'auction' | 'summary'
       isHost: false,
+      syncedWithHost: false,
+      pendingClaimTeamId: null,
       managerName: '',
       roomCode: '',
       joinInputCode: '',
-      netStatus: 'OFFLINE',  // 'OFFLINE' | 'CONNECTING' | 'LIVE P2P' | 'TAB SYNC'
+      netStatus: 'OFFLINE',  // 'OFFLINE' | 'CONNECTING' | 'CLOUD LIVE' | 'TAB SYNC'
       activeTab: 'stage',    // 'stage' | 'pool' | 'squads' | 'log'
       poolSearch: '',
       poolSetFilter: 'ALL',
@@ -905,6 +932,7 @@
         autoAdvanceCountdown: 0,
         acceleratedRound: false,
         isBiddingWar: false,
+        passedTeams: [],          // franchise IDs that tapped Pass/Out on current player
         recentLog: [],            // Live broadcast log entries
         tickerMessages: [
           '🏆 WELCOME TO PULAK KENDRA AUCTION — LIVE IPL BROADCAST STUDIO',
@@ -935,21 +963,56 @@
     }
 
     // ---------------------------
-    // 8. REAL-TIME MULTIPLAYER ENGINE (PeerJS P2P + BroadcastChannel)
+    // 8. REAL-TIME CLOUD MULTIPLAYER ENGINE (WSS MQTT + Auto-Failover + BroadcastChannel)
+    // Works reliably across ALL mobile networks (Jio, Airtel, Vi, Wi-Fi, Android & iOS)
     // ---------------------------
     const Net = (() => {
-      let peer = null;
-      let hostConnections = new Map(); // peerId -> DataConnection (Host side)
-      let clientConn = null;           // DataConnection to Host (Client side)
-      let bc = null;                   // BroadcastChannel for local multi-tab sync
+      const BROKERS = [
+        { name: 'EMQX Cloud', url: 'wss://broker.emqx.io:8084/mqtt' },
+        { name: 'HiveMQ Cloud', url: 'wss://broker.hivemq.com:8884/mqtt' },
+      ];
+
+      let mqttClient = null;
+      let bc = null;
+      let currentRoom = '';
+      let isHostMode = false;
+      let brokerIdx = 0;
+      let syncRetryTimer = null;
+      let brokerFallbackTimer = null;
+      let queuedActions = [];
+      const processedActionIds = new Set();
+
+      function topics(code) {
+        const base = `pulakkendra/ipl2026/${code}`;
+        return {
+          state: `${base}/state`,
+          actions: `${base}/actions`,
+          tick: `${base}/tick`,
+        };
+      }
 
       function cleanup() {
-        try { if (peer) peer.destroy(); } catch (e) {}
+        if (syncRetryTimer) { clearInterval(syncRetryTimer); syncRetryTimer = null; }
+        if (brokerFallbackTimer) { clearTimeout(brokerFallbackTimer); brokerFallbackTimer = null; }
+        try { if (mqttClient) mqttClient.end(true); } catch (e) {}
         try { if (bc) bc.close(); } catch (e) {}
-        peer = null;
-        clientConn = null;
-        hostConnections.clear();
+        mqttClient = null;
         bc = null;
+        queuedActions = [];
+        currentRoom = '';
+        LocalUI.syncedWithHost = false;
+        LocalUI.pendingClaimTeamId = null;
+      }
+
+      function markActionProcessed(actionId) {
+        if (!actionId) return false;
+        if (processedActionIds.has(actionId)) return true;
+        processedActionIds.add(actionId);
+        if (processedActionIds.size > 500) {
+          const first = processedActionIds.values().next().value;
+          processedActionIds.delete(first);
+        }
+        return false;
       }
 
       function setupBroadcastChannel(roomCode, isHost) {
@@ -959,137 +1022,236 @@
           const msg = ev.data;
           if (!msg || msg.senderId === CLIENT_ID) return;
           if (isHost && msg.type === 'ACTION') {
+            if (markActionProcessed(msg.action?.actionId)) return;
             handleHostAction(msg.action);
           } else if (isHost && msg.type === 'REQUEST_SYNC') {
-            broadcastState();
+            broadcastState(null);
           } else if (!isHost && msg.type === 'SYNC_STATE') {
+            LocalUI.syncedWithHost = true;
+            LocalUI.pendingClaimTeamId = null;
             applyRemoteState(msg.state, msg.fx);
+          } else if (!isHost && msg.type === 'TICK') {
+            applyRemoteTick(msg);
           }
         };
       }
 
-      function createHostRoom(roomCode) {
-        cleanup();
-        LocalUI.netStatus = 'CONNECTING';
-        setupBroadcastChannel(roomCode, true);
-
-        if (typeof window.Peer === 'undefined') {
+      function connectBroker(roomCode, isHost, managerName) {
+        if (typeof window.mqtt === 'undefined') {
           LocalUI.netStatus = 'TAB SYNC';
           render();
           return;
         }
 
+        const broker = BROKERS[brokerIdx % BROKERS.length];
+        const t = topics(roomCode);
+
         try {
-          peer = new window.Peer(`pka-room-${roomCode}`, {
-            debug: 0,
-          });
-          peer.on('open', () => {
-            LocalUI.netStatus = 'LIVE P2P';
-            showToast(`Live Room ${roomCode} is online! Friends can join from any device.`, 'success');
-            render();
-          });
-          peer.on('connection', (conn) => {
-            hostConnections.set(conn.peer, conn);
-            conn.on('open', () => {
-              conn.send({ type: 'SYNC_STATE', state: RoomState, fx: null });
-            });
-            conn.on('data', (data) => {
-              if (data && data.type === 'ACTION') {
-                handleHostAction(data.action);
-              }
-            });
-            conn.on('close', () => {
-              hostConnections.delete(conn.peer);
-            });
-          });
-          peer.on('error', () => {
-            // Fallback cleanly to BroadcastChannel multi-tab sync
-            LocalUI.netStatus = 'TAB SYNC';
-            render();
+          mqttClient = window.mqtt.connect(broker.url, {
+            clientId: `pka_${CLIENT_ID}_${Math.random().toString(36).slice(2, 6)}`,
+            clean: true,
+            connectTimeout: 8000,
+            reconnectPeriod: 1800,
+            keepalive: 30,
           });
         } catch (e) {
           LocalUI.netStatus = 'TAB SYNC';
+          render();
+          return;
         }
+
+        // If primary broker fails to connect within 6s, auto-failover to backup WSS broker
+        if (brokerFallbackTimer) clearTimeout(brokerFallbackTimer);
+        brokerFallbackTimer = setTimeout(() => {
+          if (mqttClient && !mqttClient.connected && brokerIdx === 0) {
+            try { mqttClient.end(true); } catch (e) {}
+            brokerIdx = 1;
+            connectBroker(roomCode, isHost, managerName);
+          }
+        }, 6500);
+
+        mqttClient.on('connect', () => {
+          if (brokerFallbackTimer) { clearTimeout(brokerFallbackTimer); brokerFallbackTimer = null; }
+          LocalUI.netStatus = 'CLOUD LIVE';
+
+          if (isHost) {
+            LocalUI.syncedWithHost = true;
+            mqttClient.subscribe(t.actions, { qos: 1 });
+            // Publish fresh retained state so any friend joining from another phone gets it immediately
+            broadcastState(null);
+            showToast(`Cloud Room ${roomCode} is LIVE! Any friend can join from mobile or PC.`, 'success');
+          } else {
+            mqttClient.subscribe([t.state, t.tick], { qos: 1 });
+            // Immediately announce presence & request latest state from Host
+            publishActionToCloud({
+              type: 'JOIN_MANAGER',
+              clientId: CLIENT_ID,
+              name: managerName,
+            });
+            publishActionToCloud({ type: 'REQUEST_SYNC', clientId: CLIENT_ID });
+
+            // Flush any queued actions the friend tapped while connecting
+            while (queuedActions.length > 0) {
+              const act = queuedActions.shift();
+              publishActionToCloud(act);
+            }
+          }
+          render();
+        });
+
+        mqttClient.on('message', (topic, payload) => {
+          let msg;
+          try {
+            msg = JSON.parse(payload.toString());
+          } catch (e) {
+            return;
+          }
+          if (!msg || msg.senderId === CLIENT_ID) return;
+
+          if (isHost && topic === t.actions && msg.type === 'ACTION') {
+            if (markActionProcessed(msg.action?.actionId)) return;
+            handleHostAction(msg.action);
+          } else if (!isHost && topic === t.state && msg.type === 'SYNC_STATE') {
+            const wasSynced = LocalUI.syncedWithHost;
+            LocalUI.syncedWithHost = true;
+            LocalUI.pendingClaimTeamId = null;
+            if (!wasSynced) {
+              showToast(`Synced with ${msg.state?.hostName || 'Host'}'s Room ${roomCode}! Select your team now.`, 'success');
+            }
+            applyRemoteState(msg.state, msg.fx);
+          } else if (!isHost && topic === t.tick && msg.type === 'TICK') {
+            applyRemoteTick(msg);
+          }
+        });
+
+        mqttClient.on('reconnect', () => {
+          LocalUI.netStatus = 'CONNECTING';
+          render();
+        });
+
+        mqttClient.on('offline', () => {
+          LocalUI.netStatus = 'CONNECTING';
+          render();
+        });
+
+        mqttClient.on('error', () => {
+          // Handled cleanly by reconnect / fallback timer
+        });
+      }
+
+      function publishActionToCloud(action) {
+        if (!action.actionId) {
+          action.actionId = `${CLIENT_ID}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        }
+        const packet = { type: 'ACTION', senderId: CLIENT_ID, action };
+        if (mqttClient && mqttClient.connected && currentRoom) {
+          try {
+            mqttClient.publish(topics(currentRoom).actions, JSON.stringify(packet), { qos: 1 });
+          } catch (e) {}
+        } else {
+          // Queue until socket reconnects (avoid piling up duplicate REQUEST_SYNC)
+          if (action.type !== 'REQUEST_SYNC') {
+            queuedActions.push(action);
+          }
+        }
+        if (bc) {
+          try { bc.postMessage(packet); } catch (e) {}
+        }
+      }
+
+      function createHostRoom(roomCode) {
+        cleanup();
+        currentRoom = roomCode;
+        isHostMode = true;
+        brokerIdx = 0;
+        LocalUI.netStatus = 'CONNECTING';
+        LocalUI.syncedWithHost = true;
+        setupBroadcastChannel(roomCode, true);
+        connectBroker(roomCode, true, LocalUI.managerName);
       }
 
       function joinRemoteRoom(roomCode, managerName) {
         cleanup();
+        currentRoom = roomCode;
+        isHostMode = false;
+        brokerIdx = 0;
         LocalUI.netStatus = 'CONNECTING';
+        LocalUI.syncedWithHost = false;
         setupBroadcastChannel(roomCode, false);
 
-        // Immediately ask any local Host tab via BroadcastChannel
-        let gotSync = false;
+        // Ping same-device tabs immediately
         if (bc) {
           bc.postMessage({
             type: 'ACTION',
             senderId: CLIENT_ID,
-            action: { type: 'JOIN_MANAGER', clientId: CLIENT_ID, name: managerName },
+            action: {
+              type: 'JOIN_MANAGER',
+              clientId: CLIENT_ID,
+              name: managerName,
+              actionId: `${CLIENT_ID}_join_${Date.now()}`,
+            },
           });
           bc.postMessage({ type: 'REQUEST_SYNC', senderId: CLIENT_ID });
         }
 
-        if (typeof window.Peer === 'undefined') {
-          LocalUI.netStatus = 'TAB SYNC';
-          return;
-        }
+        connectBroker(roomCode, false, managerName);
 
-        try {
-          peer = new window.Peer(undefined, { debug: 0 });
-          peer.on('open', () => {
-            const conn = peer.connect(`pka-room-${roomCode}`, { reliable: true });
-            clientConn = conn;
-            conn.on('open', () => {
-              gotSync = true;
-              LocalUI.netStatus = 'LIVE P2P';
-              conn.send({
-                type: 'ACTION',
-                action: { type: 'JOIN_MANAGER', clientId: CLIENT_ID, name: managerName },
-              });
-              showToast(`Connected to Pulak Kendra Room ${roomCode}!`, 'success');
-              render();
-            });
-            conn.on('data', (data) => {
-              if (data && data.type === 'SYNC_STATE') {
-                gotSync = true;
-                applyRemoteState(data.state, data.fx);
-              }
-            });
-            conn.on('close', () => {
-              showToast('Connection to Host closed.', 'warn');
-              LocalUI.netStatus = 'OFFLINE';
-              render();
-            });
-            conn.on('error', () => {
-              if (!gotSync) {
-                showToast(`Room ${roomCode} not found online. Make sure the Host has opened it!`, 'error');
-              }
-            });
-          });
-          peer.on('error', () => {
-            if (!gotSync) {
-              LocalUI.netStatus = 'TAB SYNC';
-              render();
-            }
-          });
-        } catch (e) {
-          LocalUI.netStatus = 'TAB SYNC';
-        }
+        // Keep requesting sync every 2.5s until Host responds
+        syncRetryTimer = setInterval(() => {
+          if (LocalUI.syncedWithHost) {
+            clearInterval(syncRetryTimer);
+            syncRetryTimer = null;
+            return;
+          }
+          requestManualSync(false);
+        }, 2500);
+      }
+
+      function requestManualSync(notify = true) {
+        if (isHostMode || !currentRoom) return;
+        publishActionToCloud({
+          type: 'JOIN_MANAGER',
+          clientId: CLIENT_ID,
+          name: LocalUI.managerName,
+        });
+        publishActionToCloud({ type: 'REQUEST_SYNC', clientId: CLIENT_ID });
+        if (notify) showToast('Syncing with Host room...', 'info');
       }
 
       function broadcastState(fx = null) {
+        if (!isHostMode || !currentRoom) return;
         RoomState.stateVersion = (RoomState.stateVersion || 0) + 1;
-        // Broadcast to PeerJS clients
-        hostConnections.forEach((conn) => {
-          if (conn && conn.open) {
-            try { conn.send({ type: 'SYNC_STATE', state: RoomState, fx }); } catch (e) {}
-          }
-        });
-        // Broadcast to local BroadcastChannel tabs
-        if (bc) {
-          try { bc.postMessage({ type: 'SYNC_STATE', senderId: CLIENT_ID, state: RoomState, fx }); } catch (e) {}
+        const packet = { type: 'SYNC_STATE', senderId: CLIENT_ID, state: RoomState, fx };
+
+        if (mqttClient && mqttClient.connected) {
+          try {
+            // Publish with retain: true so new phones immediately receive full state upon joining!
+            mqttClient.publish(topics(currentRoom).state, JSON.stringify(packet), { qos: 1, retain: true });
+          } catch (e) {}
         }
-        // Trigger FX locally for Host too
+        if (bc) {
+          try { bc.postMessage(packet); } catch (e) {}
+        }
         if (fx) triggerClientFX(fx);
+      }
+
+      function broadcastTick() {
+        if (!isHostMode || !currentRoom) return;
+        const tickPacket = {
+          type: 'TICK',
+          senderId: CLIENT_ID,
+          timer: RoomState.timer,
+          timerRunning: RoomState.timerRunning,
+          autoAdvanceCountdown: RoomState.autoAdvanceCountdown,
+        };
+        if (mqttClient && mqttClient.connected) {
+          try {
+            mqttClient.publish(topics(currentRoom).tick, JSON.stringify(tickPacket), { qos: 0, retain: false });
+          } catch (e) {}
+        }
+        if (bc) {
+          try { bc.postMessage(tickPacket); } catch (e) {}
+        }
       }
 
       function sendAction(action) {
@@ -1097,16 +1259,28 @@
           handleHostAction(action);
           return;
         }
-        if (clientConn && clientConn.open) {
-          clientConn.send({ type: 'ACTION', action });
-        }
-        if (bc) {
-          bc.postMessage({ type: 'ACTION', senderId: CLIENT_ID, action });
-        }
+        publishActionToCloud(action);
       }
 
-      return { createHostRoom, joinRemoteRoom, broadcastState, sendAction, cleanup };
+      return { createHostRoom, joinRemoteRoom, requestManualSync, broadcastState, broadcastTick, sendAction, cleanup };
     })();
+
+    function applyRemoteTick(msg) {
+      if (typeof msg.timer === 'number') RoomState.timer = msg.timer;
+      if (typeof msg.timerRunning === 'boolean') RoomState.timerRunning = msg.timerRunning;
+      if (typeof msg.autoAdvanceCountdown === 'number') {
+        const prevAuto = RoomState.autoAdvanceCountdown;
+        RoomState.autoAdvanceCountdown = msg.autoAdvanceCountdown;
+        if (prevAuto !== msg.autoAdvanceCountdown && RoomState.stageBanner) {
+          render();
+          return;
+        }
+      }
+      if (RoomState.timer <= 5 && RoomState.timer > 0 && RoomState.timerRunning) {
+        SoundFX.tick(RoomState.timer <= 3);
+      }
+      renderTimerOnly();
+    }
 
     function applyRemoteState(newState, fx) {
       RoomState = newState;
@@ -1145,9 +1319,42 @@
         showSetTransitionSplash(fx.setName, fx.count);
       } else if (fx.type === 'TEAM_CLAIM') {
         SoundFX.teamClaim();
+      } else if (fx.type === 'REACTION') {
+        spawnFloatingReaction(fx.emoji, fx.sender);
       } else if (fx.type === 'TOAST') {
         showToast(fx.msg, fx.level || 'info');
       }
+    }
+
+    function spawnFloatingReaction(emoji, sender) {
+      const stage = document.getElementById('reactionStage');
+      if (!stage) return;
+      const el = document.createElement('div');
+      const leftPct = 12 + Math.random() * 76;
+      el.className = 'reaction-bubble flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-900/90 border border-amber-400/40 shadow-xl backdrop-blur-md';
+      el.style.left = `${leftPct}%`;
+      el.innerHTML = `<span class="text-lg leading-none">${escapeHtml(emoji)}</span><span class="text-[10px] font-bold text-amber-200">${escapeHtml(sender || '')}</span>`;
+      stage.appendChild(el);
+      setTimeout(() => el.remove(), 2500);
+    }
+
+    function getTeamRoleCounts(team) {
+      const counts = { BAT: 0, AR: 0, WK: 0, BWL: 0 };
+      (team?.squad || []).forEach((s) => {
+        const r = (s.role || '').toLowerCase();
+        if (r.includes('wicket')) counts.WK++;
+        else if (r.includes('all')) counts.AR++;
+        else if (r.includes('bowl')) counts.BWL++;
+        else counts.BAT++;
+      });
+      return counts;
+    }
+
+    function getMaxSafeBid(team) {
+      if (!team) return 0;
+      // Reserve minimum ₹30L per slot up to an 11-player playing XI
+      const slotsNeededForXI = Math.max(0, 11 - (team.squad?.length || 0) - 1);
+      return Math.max(0, (team.purse || 0) - slotsNeededForXI * 30);
     }
 
     function triggerShake() {
@@ -1188,7 +1395,7 @@
           if (RoomState.autoAdvanceCountdown <= 0) {
             hostAdvanceToNextPlayer();
           } else {
-            Net.broadcastState(null);
+            Net.broadcastTick();
             render();
           }
           return;
@@ -1205,7 +1412,7 @@
             RoomState.timerRunning = false;
             hostFinalizeCurrentPlayer();
           } else {
-            Net.broadcastState(null);
+            Net.broadcastTick();
             renderTimerOnly();
           }
         }
@@ -1227,6 +1434,11 @@
       if (!LocalUI.isHost || !action) return;
 
       switch (action.type) {
+        case 'REQUEST_SYNC': {
+          Net.broadcastState(null);
+          break;
+        }
+
         case 'JOIN_MANAGER': {
           const { clientId, name } = action;
           if (!RoomState.connectedManagers[clientId]) {
@@ -1332,6 +1544,8 @@
           RoomState.leadingTeamId = teamId;
           RoomState.timer = 15;
           RoomState.timerRunning = true;
+          // If this team had passed earlier, remove from passed list
+          RoomState.passedTeams = (RoomState.passedTeams || []).filter((id) => id !== teamId);
           RoomState.bidHistory.push({
             teamId,
             amount: nextBid,
@@ -1393,6 +1607,28 @@
           Net.broadcastState({ type: 'RTM', teamId });
           updateThemeLights();
           render();
+          break;
+        }
+
+        case 'PASS_PLAYER': {
+          if (RoomState.phase !== 'live' || RoomState.stageBanner) return;
+          const { teamId } = action;
+          if (!teamId || RoomState.leadingTeamId === teamId) return;
+          if (!Array.isArray(RoomState.passedTeams)) RoomState.passedTeams = [];
+          if (!RoomState.passedTeams.includes(teamId)) {
+            RoomState.passedTeams.push(teamId);
+            const t = RoomState.teams[teamId];
+            addBroadcastLog(`✋ ${t?.short || teamId} passed on this lot.`);
+            Net.broadcastState(null);
+            render();
+          }
+          break;
+        }
+
+        case 'SEND_REACTION': {
+          const { emoji, sender } = action;
+          if (!emoji) return;
+          Net.broadcastState({ type: 'REACTION', emoji, sender });
           break;
         }
       }
@@ -1470,6 +1706,7 @@
       RoomState.stageBanner = null;
       RoomState.isBiddingWar = false;
       RoomState.acceleratedRound = false;
+      RoomState.passedTeams = [];
       LocalUI.screen = 'auction';
 
       const setCount = roster.filter((p) => p.set === roster[0].set).length;
@@ -1557,6 +1794,7 @@
       RoomState.stageBanner = null;
       RoomState.autoAdvanceCountdown = 0;
       RoomState.isBiddingWar = false;
+      RoomState.passedTeams = [];
 
       let fx = null;
       if (nextP.set !== prevSet) {
@@ -1591,6 +1829,7 @@
       RoomState.stageBanner = null;
       RoomState.autoAdvanceCountdown = 0;
       RoomState.isBiddingWar = false;
+      RoomState.passedTeams = [];
       LocalUI.activeTab = 'stage';
       addBroadcastLog(`🎬 Host pulled ${p.name} directly onto the Live Stage!`);
       Net.broadcastState(null);
@@ -1649,6 +1888,7 @@
       RoomState.timer = 12;
       RoomState.timerRunning = true;
       RoomState.stageBanner = null;
+      RoomState.passedTeams = [];
       addBroadcastLog(`⚡ ACCELERATED ROUND STARTED! ${unsold.length} unsold players return at 50% base price!`);
       addTicker(`⚡ ACCELERATED ROUND LIVE — ${unsold.length} PLAYERS AT 50% BASE PRICE!`);
       Net.broadcastState({ type: 'SET_CHANGE', setName: 'Accelerated Round', count: unsold.length });
@@ -1682,16 +1922,26 @@
 
     // Fast lightweight timer update without full DOM re-render (preserves animations & inputs)
     function renderTimerOnly() {
+      const urgent = RoomState.timer <= 5;
       const el = document.getElementById('liveTimerValue');
       const ring = document.getElementById('liveTimerRing');
-      if (!el || !ring) return;
-      el.textContent = `${RoomState.timer}s`;
-      const urgent = RoomState.timer <= 5;
-      ring.className = `flex items-center justify-center w-16 h-16 sm:w-20 sm:h-20 rounded-2xl border-2 font-display text-2xl sm:text-3xl font-bold transition-all ${
-        urgent
-          ? 'bg-rose-500/25 border-rose-400 text-rose-300 animate-pulse shadow-[0_0_25px_rgba(244,63,94,0.6)]'
-          : 'bg-slate-900/90 border-amber-400/50 text-amber-300'
-      }`;
+      if (el && ring) {
+        el.textContent = `${RoomState.timer}s`;
+        ring.className = `flex items-center justify-center w-11 h-11 sm:w-12 sm:h-12 rounded-xl border-2 font-display text-lg sm:text-xl font-bold transition-all ${
+          urgent
+            ? 'bg-rose-500/25 border-rose-400 text-rose-300 animate-pulse shadow-[0_0_20px_rgba(244,63,94,0.6)]'
+            : 'bg-slate-900/90 border-amber-400/50 text-amber-300'
+        }`;
+      }
+      const modalEl = document.getElementById('modalLiveTimerValue');
+      if (modalEl) {
+        modalEl.textContent = `${RoomState.timer}s`;
+        modalEl.className = `px-2.5 py-1 rounded-lg border font-display text-base font-bold ${
+          urgent
+            ? 'bg-rose-500/25 border-rose-400 text-rose-300 animate-pulse'
+            : 'bg-slate-900 border-amber-400/50 text-amber-300'
+        }`;
+      }
     }
 
     // ---------------------------
@@ -1886,8 +2136,8 @@
           <!-- 10 Franchise Badges Strip -->
           <div class="mt-8 flex flex-wrap items-center justify-center gap-2 max-w-3xl opacity-85">
             ${FRANCHISES.map((f) => `
-              <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border" style="background:${f.primary}18; border-color:${f.primary}55; color:#f8fafc;">
-                <span>${f.emoji}</span>${f.short}
+              <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border" style="background:${f.primary}18; border-color:${f.primary}55; color:#f8fafc;">
+                <span>${f.emoji}</span> ${f.short}
               </span>
             `).join('')}
           </div>
@@ -1895,56 +2145,91 @@
       `;
     }
 
-    // ---- SCREEN 2: LOBBY (10 TEAMS EXCLUSIVE LOCKING + MIN 4 GATE + ROSTER STUDIO) ----
+    // ---- SCREEN 2: LOBBY (10 TEAMS EXCLUSIVE LOCKING + MIN 4 TEAMS HOST LAUNCH GATE) ----
     function renderLobbyScreen() {
       const claimedCount = getClaimedTeamCount();
-      const readyPct = Math.min(100, Math.round((claimedCount / RoomState.minTeamsToStart) * 100));
-      const canStart = LocalUI.isHost && claimedCount >= RoomState.minTeamsToStart;
       const myTeamId = getMyTeamId();
-      const totalSelectedPlayers = hostBuildOrderedRoster().length;
+      const canStart = LocalUI.isHost && claimedCount >= RoomState.minTeamsToStart;
+      const readyPct = Math.min(100, Math.round((claimedCount / RoomState.minTeamsToStart) * 100));
+
+      let totalSelectedPlayers = 0;
+      if (RoomState.rosterMode === 'builtin') {
+        totalSelectedPlayers = BUILTIN_PLAYERS.filter((p) => RoomState.enabledSets.includes(p.set)).length;
+      } else if (RoomState.rosterMode === 'hybrid') {
+        totalSelectedPlayers = BUILTIN_PLAYERS.filter((p) => RoomState.enabledSets.includes(p.set)).length + RoomState.customPlayers.length;
+      } else {
+        totalSelectedPlayers = RoomState.customPlayers.length;
+      }
 
       return `
-        <div class="flex-1 flex flex-col max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 gap-5">
-          <!-- Top Lobby Header -->
-          <header class="glass-panel rounded-3xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div class="flex items-center gap-3.5">
-              <div class="w-12 h-12 rounded-2xl bg-gradient-to-br from-amber-400 to-orange-600 flex items-center justify-center text-2xl shadow-lg shrink-0">🏆</div>
+        <div class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 flex flex-col gap-4">
+          <!-- Lobby Header -->
+          <header class="glass-panel rounded-2xl p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 to-orange-600 flex items-center justify-center text-xl shadow-lg shrink-0">
+                🏏
+              </div>
               <div>
                 <div class="flex flex-wrap items-center gap-2">
-                  <h1 class="font-display text-2xl sm:text-3xl font-bold uppercase tracking-wider text-white">PULAK KENDRA AUCTION</h1>
-                  <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider ${LocalUI.isHost ? 'bg-amber-500/20 text-amber-300 border border-amber-400/40' : 'bg-sky-500/20 text-sky-300 border border-sky-400/40'}">
-                    ${LocalUI.isHost ? '👑 ROOM HOST' : '🎮 MANAGER'}
-                  </span>
-                  <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase bg-emerald-500/15 text-emerald-300 border border-emerald-400/35">
+                  <h1 class="font-display text-xl sm:text-2xl font-bold uppercase tracking-wider text-white">Pulak Kendra Auction</h1>
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                    LocalUI.netStatus === 'CLOUD LIVE'
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/35'
+                      : 'bg-amber-500/15 text-amber-300 border border-amber-400/35 animate-pulse'
+                  }">
                     ● ${escapeHtml(LocalUI.netStatus)}
                   </span>
                 </div>
-                <p class="text-xs text-slate-400 mt-0.5">
+                <p class="text-[11px] text-slate-400 mt-0.5">
                   Signed in as <strong class="text-slate-200">${escapeHtml(LocalUI.managerName)}</strong> •
                   Host: <strong class="text-amber-300">${escapeHtml(RoomState.hostName)}</strong>
                 </p>
               </div>
             </div>
 
-            <!-- Room Code Box + Actions -->
-            <div class="flex flex-wrap items-center gap-2.5">
-              <div class="flex items-center gap-2 px-4 py-2 rounded-2xl bg-slate-900/90 border border-amber-400/40">
+            <!-- Compact Room Code Box + Actions -->
+            <div class="flex flex-wrap items-center gap-2">
+              <div class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-amber-400/40">
                 <div>
-                  <div class="text-[10px] uppercase tracking-widest text-slate-400 font-bold">ROOM CODE</div>
-                  <div class="font-display text-2xl font-bold tracking-[0.2em] text-amber-300 leading-none">${escapeHtml(RoomState.roomCode)}</div>
+                  <div class="text-[9px] uppercase tracking-widest text-slate-400 font-bold">ROOM CODE</div>
+                  <div class="font-display text-lg font-bold tracking-[0.18em] text-amber-300 leading-none">${escapeHtml(RoomState.roomCode)}</div>
                 </div>
-                <button id="btnCopyRoomCode" class="ml-2 px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 text-xs font-bold transition">
-                  📋 Copy
+                <button id="btnCopyRoomCode" class="ml-1 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 text-[11px] font-bold transition">
+                  📋 Code
+                </button>
+                <button id="btnCopyInviteLink" class="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 text-sky-200 text-[11px] font-bold transition">
+                  🔗 Link
                 </button>
               </div>
-              <button id="btnToggleMute" class="px-3.5 py-3 rounded-2xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-sm font-bold transition">
-                ${SoundFX.isMuted() ? '🔇 Muted' : '🔊 SFX On'}
+              ${!LocalUI.isHost ? `
+                <button id="btnRetrySync" class="px-2.5 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-[11px] font-bold transition">
+                  ↻ Sync
+                </button>
+              ` : ''}
+              <button id="btnToggleMute" class="px-2.5 py-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs font-bold transition">
+                ${SoundFX.isMuted() ? '🔇' : '🔊'}
               </button>
-              <button id="btnLeaveRoom" class="px-3.5 py-3 rounded-2xl bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 text-xs font-bold uppercase tracking-wider transition">
+              <button id="btnLeaveRoom" class="px-2.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 text-[11px] font-bold uppercase tracking-wider transition">
                 Exit
               </button>
             </div>
           </header>
+
+          ${!LocalUI.isHost && !LocalUI.syncedWithHost ? `
+            <!-- Live Syncing Notice for Joining Friends -->
+            <div class="glass-panel rounded-2xl p-4 border border-sky-400/50 bg-sky-950/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <span class="w-3 h-3 rounded-full bg-sky-400 animate-ping shrink-0"></span>
+                <div>
+                  <div class="text-sm font-bold text-sky-200">Connecting to Host Room (${escapeHtml(LocalUI.roomCode)})...</div>
+                  <div class="text-xs text-slate-300">Make sure your Host has created room <strong>${escapeHtml(LocalUI.roomCode)}</strong> and sees <strong>CLOUD LIVE</strong> on their screen.</div>
+                </div>
+              </div>
+              <button id="btnRetrySyncBanner" class="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold uppercase shrink-0">
+                ↻ Retry Sync Now
+              </button>
+            </div>
+          ` : ''}
 
           <!-- Minimum 4 Teams Launch Readiness Bar -->
           <section class="glass-panel rounded-3xl p-4 sm:p-5 border ${canStart ? 'border-emerald-400/50' : 'border-amber-400/30'}">
@@ -1975,9 +2260,9 @@
                   <button
                     id="btnStartAuction"
                     ${canStart ? '' : 'disabled'}
-                    class="w-full md:w-auto px-7 py-4 rounded-2xl font-display text-xl font-bold uppercase tracking-wider transition flex items-center justify-center gap-2 ${
+                    class="w-full md:w-auto px-5 py-2.5 rounded-xl font-display text-base font-bold uppercase tracking-wider transition flex items-center justify-center gap-2 ${
                       canStart
-                        ? 'bg-gradient-to-r from-emerald-500 via-teal-400 to-emerald-500 text-slate-950 shadow-[0_10px_35px_rgba(16,185,129,0.45)] hover:brightness-110 active:scale-[0.98]'
+                        ? 'bg-gradient-to-r from-emerald-500 via-teal-400 to-emerald-500 text-slate-950 shadow-[0_8px_25px_rgba(16,185,129,0.45)] hover:brightness-110 active:scale-[0.98]'
                         : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
                     }"
                   >
@@ -2048,6 +2333,10 @@
                               🔒 NOT AVAILABLE
                             </span>
                             <div class="text-[11px] text-rose-200/90 font-semibold mt-1 truncate max-w-[110px]">${escapeHtml(t.managerName)}</div>
+                          ` : LocalUI.pendingClaimTeamId === f.id ? `
+                            <span class="inline-block px-2.5 py-1 rounded-lg bg-sky-500/25 border border-sky-400 text-sky-200 text-[10px] font-extrabold uppercase tracking-wider animate-pulse">
+                              LOCKING...
+                            </span>
                           ` : `
                             <span class="inline-block px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-400/40 text-amber-300 text-[10px] font-extrabold uppercase tracking-wider group-hover:bg-amber-400 group-hover:text-slate-950 transition">
                               SELECT
@@ -2238,57 +2527,53 @@
                     isCurrent
                       ? 'bg-amber-400/20 border-amber-400 text-amber-200 shadow-[0_0_15px_rgba(245,158,11,0.3)]'
                       : done
-                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400/80 line-through'
-                        : 'bg-slate-900/70 border-slate-800 text-slate-400'
+                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300 opacity-75'
+                        : 'bg-slate-900/80 border-slate-800 text-slate-400'
                   }">
                     <span>${info.icon}</span>
                     <span>${escapeHtml(s)}</span>
-                    <span class="text-[10px] opacity-75">(${rem})</span>
+                    <span class="text-[10px] opacity-80">(${done ? '✓' : rem})</span>
                   </div>
                 `;
               }).join('')}
             </div>
           </div>
 
-          <!-- Active Tab Content -->
-          <main class="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 sm:py-5">
+          <!-- Active Tab Main Content -->
+          <main class="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4">
             ${LocalUI.activeTab === 'stage' ? renderStageTab(player, leadTeam, myTeam, activeTeams) : ''}
             ${LocalUI.activeTab === 'pool' ? renderPoolTab() : ''}
             ${LocalUI.activeTab === 'squads' ? renderSquadsTab(activeTeams) : ''}
             ${LocalUI.activeTab === 'log' ? renderLogTab() : ''}
           </main>
 
-          <!-- Live Bottom Broadcast Ticker -->
-          <footer class="fixed bottom-0 inset-x-0 z-40 bg-slate-950/95 border-t border-amber-500/35 h-10 flex items-center overflow-hidden">
-            <div class="shrink-0 bg-gradient-to-r from-amber-500 to-yellow-400 text-slate-950 font-display font-bold text-xs uppercase tracking-widest px-3 sm:px-4 h-full flex items-center z-10 shadow-lg">
-              PULAK KENDRA LIVE
-            </div>
-            <div class="flex-1 overflow-hidden">
-              <div class="ticker-track text-xs font-semibold text-slate-200">
-                ${[...RoomState.tickerMessages, ...RoomState.tickerMessages].map((m) => `
-                  <span class="mx-6 inline-flex items-center gap-2 whitespace-nowrap">
-                    <span class="text-amber-400">◆</span> ${escapeHtml(m)}
-                  </span>
-                `).join('')}
-              </div>
+          <!-- Fixed Bottom Broadcast News Ticker -->
+          <footer class="fixed bottom-0 inset-x-0 z-40 bg-slate-950/95 border-t border-amber-500/30 py-2 overflow-hidden">
+            <div class="ticker-track flex items-center gap-10 text-xs font-bold tracking-wider uppercase text-amber-200">
+              ${[...RoomState.tickerMessages, ...RoomState.tickerMessages].map((m) => `
+                <span class="inline-flex items-center gap-2 whitespace-nowrap">
+                  <span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+                  ${escapeHtml(m)}
+                </span>
+              `).join('')}
             </div>
           </footer>
         </div>
       `;
     }
 
-    // ---- STAGE TAB: FULL PLAYER DETAILS SPOTLIGHT + BIDDING WAR + PADDLE + HOST CONTROLS ----
+    // ---- STAGE TAB: COMPACT ALL-IN-ONE PLAYER DETAILS + LIVE TIMER + BID BUTTONS + REACTIONS ----
     function renderStageTab(player, leadTeam, myTeam, activeTeams) {
       if (!player) {
         return `
-          <div class="glass-panel rounded-3xl p-10 text-center max-w-xl mx-auto mt-10">
-            <div class="text-5xl mb-3">🏆</div>
-            <h2 class="font-display text-3xl font-bold uppercase text-white">All Lots Completed!</h2>
-            <p class="text-sm text-slate-400 mt-2">Host can trigger an Accelerated Round for unsold players or finalize the auction summary.</p>
+          <div class="glass-panel rounded-3xl p-8 text-center max-w-xl mx-auto mt-8">
+            <div class="text-4xl mb-2">🏆</div>
+            <h2 class="font-display text-2xl font-bold uppercase text-white">All Lots Completed!</h2>
+            <p class="text-xs text-slate-400 mt-1.5">Host can trigger an Accelerated Round for unsold players or finalize the auction summary.</p>
             ${LocalUI.isHost ? `
-              <div class="flex flex-wrap justify-center gap-3 mt-6">
-                <button id="btnAcceleratedRound" class="px-5 py-3 rounded-2xl bg-amber-500 text-slate-950 font-bold text-sm">⚡ Start Accelerated Round</button>
-                <button id="btnFinishAuction" class="px-5 py-3 rounded-2xl bg-emerald-500 text-slate-950 font-bold text-sm">🏆 Finish &amp; Show Summary</button>
+              <div class="flex flex-wrap justify-center gap-2 mt-5">
+                <button id="btnAcceleratedRound" class="px-4 py-2 rounded-xl bg-amber-500 text-slate-950 font-bold text-xs">⚡ Accelerated Round</button>
+                <button id="btnFinishAuction" class="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs">🏆 Finish &amp; Summary</button>
               </div>
             ` : ''}
           </div>
@@ -2302,6 +2587,9 @@
       const nextRequiredBid = RoomState.leadingTeamId ? RoomState.currentBid + nextInc : player.basePrice;
       const setInfo = SET_META[player.set] || { badge: 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-400/40', icon: '✨' };
       const recentBidPop = Date.now() - LocalUI.lastBidAnimStamp < 700;
+      const passedList = RoomState.passedTeams || [];
+      const myPassed = Boolean(myTeam && passedList.includes(myTeam.id));
+      const myMaxSafe = myTeam ? getMaxSafeBid(myTeam) : 0;
 
       // Check if my team can bid right now
       const myCanBid = Boolean(
@@ -2311,6 +2599,12 @@
         myTeam.purse >= nextRequiredBid &&
         myTeam.squad.length < 25
       );
+
+      // Next 2 upcoming players in queue
+      const upNext = RoomState.players
+        .slice(RoomState.currentIndex + 1)
+        .filter((p) => p.status === 'pending')
+        .slice(0, 2);
 
       // Teams eligible for RTM right now
       const rtmTeams = activeTeams.filter(
@@ -2322,230 +2616,256 @@
       );
 
       return `
-        <div class="grid grid-cols-1 xl:grid-cols-12 gap-5">
-          <!-- LEFT / CENTER: 3D HOLO-FOIL FULL PLAYER DETAILS CARD + BIDDING STAGE -->
-          <div class="xl:col-span-8 flex flex-col gap-4">
+        <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
+          <!-- LEFT / CENTER: COMPACT ALL-IN-ONE PLAYER DETAILS + LIVE BIDDING CARD -->
+          <div class="xl:col-span-8 flex flex-col gap-3">
 
-            <!-- Main Player Spotlight Card -->
-            <div class="holo-card rounded-3xl p-4 sm:p-6 relative ${recentBidPop ? 'shockwave-active' : ''}">
+            <!-- Main Compact Player Spotlight & Live Bid Card -->
+            <div class="holo-card rounded-2xl p-3.5 sm:p-4 relative ${recentBidPop ? 'shockwave-active' : ''}">
               <!-- SOLD / UNSOLD / RTM Broadcast Stamp Overlay -->
               ${RoomState.stageBanner ? renderStageStampOverlay(RoomState.stageBanner) : ''}
 
-              <!-- Top Row: Lot #, Set Badge, Bidding War Alert, Countdown Clock -->
-              <div class="relative z-10 flex flex-wrap items-center justify-between gap-3 mb-4">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="px-3 py-1 rounded-xl bg-slate-900/90 border border-white/15 font-display text-sm font-bold tracking-wider text-amber-300">
-                    LOT #${lotNumber} / ${RoomState.players.length}
+              <!-- Row 1: Compact Meta Badges + Live Countdown Clock -->
+              <div class="relative z-10 flex items-center justify-between gap-2 mb-3">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="px-2 py-0.5 rounded-lg bg-slate-900/90 border border-white/15 font-display text-xs font-bold tracking-wider text-amber-300">
+                    LOT #${lotNumber}/${RoomState.players.length}
                   </span>
-                  <span class="px-3 py-1 rounded-xl border text-xs font-extrabold uppercase tracking-wider ${setInfo.badge}">
-                    ${setInfo.icon} ${escapeHtml(player.set)} Set
+                  <span class="px-2 py-0.5 rounded-lg border text-[10px] font-extrabold uppercase tracking-wider ${setInfo.badge}">
+                    ${setInfo.icon} ${escapeHtml(player.set)}
                   </span>
-                  <span class="px-2.5 py-1 rounded-xl text-xs font-bold border ${isOverseas ? 'bg-indigo-500/20 border-indigo-400/40 text-indigo-200' : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'}">
-                    ${isOverseas ? '✈️ Overseas' : '🇮🇳 Indian Cap'}
+                  <span class="px-2 py-0.5 rounded-lg text-[10px] font-bold border ${isOverseas ? 'bg-indigo-500/20 border-indigo-400/40 text-indigo-200' : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'}">
+                    ${isOverseas ? '✈️ Overseas' : '🇮🇳 Indian'}
                   </span>
+                  <button data-view-player="${escapeHtml(player.id)}" class="px-2 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-white/15 text-[10px] font-bold text-sky-300 transition">
+                    🔍 Full Card
+                  </button>
                   ${RoomState.isBiddingWar && !RoomState.stageBanner ? `
-                    <span class="px-3 py-1 rounded-xl bg-rose-500/25 border border-rose-400 text-rose-200 text-xs font-extrabold uppercase animate-bounce">
-                      🔥 BIDDING WAR!
+                    <span class="px-2 py-0.5 rounded-lg bg-rose-500/25 border border-rose-400 text-rose-200 text-[10px] font-extrabold uppercase animate-bounce">
+                      🔥 WAR!
                     </span>
                   ` : ''}
                 </div>
 
-                <!-- Live 15s Countdown Clock -->
-                <div id="liveTimerRing" class="flex items-center justify-center w-16 h-16 sm:w-20 sm:h-20 rounded-2xl border-2 font-display text-2xl sm:text-3xl font-bold transition-all ${
+                <!-- Compact Live 15s Countdown Clock -->
+                <div id="liveTimerRing" class="flex items-center justify-center w-11 h-11 sm:w-12 sm:h-12 rounded-xl border-2 font-display text-lg sm:text-xl font-bold shrink-0 transition-all ${
                   RoomState.timer <= 5
-                    ? 'bg-rose-500/25 border-rose-400 text-rose-300 animate-pulse shadow-[0_0_25px_rgba(244,63,94,0.6)]'
+                    ? 'bg-rose-500/25 border-rose-400 text-rose-300 animate-pulse shadow-[0_0_20px_rgba(244,63,94,0.6)]'
                     : 'bg-slate-900/90 border-amber-400/50 text-amber-300'
                 }">
                   <span id="liveTimerValue">${RoomState.timer}s</span>
                 </div>
               </div>
 
-              <!-- Player Photo + Full Bio + 6-Metric Career Dashboard -->
-              <div class="relative z-10 grid grid-cols-1 md:grid-cols-12 gap-5 items-stretch">
-                <!-- Player Photo Frame -->
-                <div class="md:col-span-4 flex flex-col">
-                  <div class="relative aspect-[4/4.6] w-full max-w-[260px] mx-auto md:max-w-none rounded-2xl overflow-hidden border-2 border-white/15 bg-slate-900 shadow-2xl">
-                    <div
-                      data-photo-slot="${escapeHtml(player.id)}"
-                      data-primary="${leadTeam ? leadTeam.primary : '#f59e0b'}"
-                      class="w-full h-full skeleton-shimmer"
-                    ></div>
-                    <!-- Bottom Gradient Overlay inside photo -->
-                    <div class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950 via-slate-950/70 to-transparent p-3">
-                      <div class="text-[11px] font-bold uppercase tracking-widest text-amber-300">${escapeHtml(player.role)}</div>
-                      <div class="text-xs text-slate-200 font-medium">${escapeHtml(player.country)}</div>
-                    </div>
+              <!-- Row 2: Smaller Compact Player Image + All Player Details Side-by-Side -->
+              <div class="relative z-10 flex flex-row gap-3 sm:gap-4 items-start">
+                <!-- Compact Smaller Player Portrait -->
+                <div class="w-24 h-28 sm:w-32 sm:h-36 shrink-0 relative rounded-xl overflow-hidden border border-white/15 bg-slate-900 shadow-xl">
+                  <div
+                    data-photo-slot="${escapeHtml(player.id)}"
+                    data-primary="${leadTeam ? leadTeam.primary : '#f59e0b'}"
+                    class="w-full h-full skeleton-shimmer"
+                  ></div>
+                  <div class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950 via-slate-950/75 to-transparent px-2 py-1">
+                    <div class="text-[9px] font-extrabold uppercase tracking-wider text-amber-300 truncate">${escapeHtml(player.role)}</div>
+                    <div class="text-[9px] text-slate-200 truncate">${escapeHtml(player.country)}</div>
                   </div>
                 </div>
 
-                <!-- Full Player Details & Career Dashboard -->
-                <div class="md:col-span-8 flex flex-col justify-between gap-4">
-                  <div>
-                    <div class="flex flex-wrap items-start justify-between gap-2">
-                      <div>
-                        <h2 class="font-display text-3xl sm:text-5xl font-bold uppercase tracking-wide text-white leading-tight">
-                          ${escapeHtml(player.name)}
-                        </h2>
-                        <p class="text-xs sm:text-sm font-semibold text-amber-300/95 mt-1">
-                          🎯 ${escapeHtml(player.style)}
-                        </p>
-                      </div>
-                      <div class="px-3 py-1.5 rounded-xl bg-slate-900/80 border border-white/10 text-right">
-                        <div class="text-[10px] uppercase tracking-wider text-slate-400 font-bold">Base Price</div>
-                        <div class="font-display text-xl font-bold text-white">${formatINR(player.basePrice)}</div>
-                      </div>
+                <!-- Full Player Details + 6-Metric Compact Career Dashboard -->
+                <div class="flex-1 min-w-0 flex flex-col gap-2">
+                  <div class="flex flex-wrap items-start justify-between gap-1.5">
+                    <div class="min-w-0">
+                      <h2 class="font-display text-2xl sm:text-3xl font-bold uppercase tracking-wide text-white leading-none truncate">
+                        ${escapeHtml(player.name)}
+                      </h2>
+                      <p class="text-[11px] font-semibold text-amber-300/95 mt-1 truncate">
+                        🎯 ${escapeHtml(player.style)}
+                      </p>
                     </div>
-
-                    <!-- Scout Bio -->
-                    <p class="mt-2.5 text-xs sm:text-sm text-slate-300 bg-slate-900/60 border border-white/5 rounded-xl px-3.5 py-2.5 leading-relaxed">
-                      📝 <strong class="text-slate-100">Scout Report:</strong> ${escapeHtml(player.bio)}
-                    </p>
+                    <div class="px-2 py-1 rounded-lg bg-slate-900/85 border border-white/10 text-right shrink-0">
+                      <div class="text-[9px] uppercase tracking-wider text-slate-400 font-bold">Base</div>
+                      <div class="font-display text-sm font-bold text-white leading-none">${formatINR(player.basePrice)}</div>
+                    </div>
                   </div>
 
-                  <!-- 6-Metric Career Dashboard -->
-                  <div class="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                  <!-- Compact Scout Bio -->
+                  <p class="text-[11px] text-slate-300 bg-slate-900/60 border border-white/5 rounded-lg px-2.5 py-1.5 leading-snug line-clamp-2">
+                    📝 ${escapeHtml(player.bio)}
+                  </p>
+
+                  <!-- 6-Metric Compact Career Stats -->
+                  <div class="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
                     ${[
-                      { label: 'MATCHES', val: player.matches || 0, color: 'text-white' },
-                      { label: 'RUNS',    val: player.runs || 0,    color: 'text-sky-300' },
-                      { label: 'STRIKE RT', val: player.sr ? Number(player.sr).toFixed(1) : '—', color: 'text-amber-300' },
-                      { label: 'WICKETS', val: player.wkts || 0,    color: 'text-rose-300' },
-                      { label: 'ECONOMY', val: player.econ ? Number(player.econ).toFixed(1) : '—', color: 'text-emerald-300' },
-                      { label: 'IMPACT',  val: `${impact}/99`,      color: 'text-fuchsia-300' },
+                      { label: 'MAT', val: player.matches || 0, color: 'text-white' },
+                      { label: 'RUNS', val: player.runs || 0, color: 'text-sky-300' },
+                      { label: 'SR', val: player.sr ? Number(player.sr).toFixed(1) : '—', color: 'text-amber-300' },
+                      { label: 'WKTS', val: player.wkts || 0, color: 'text-rose-300' },
+                      { label: 'ECON', val: player.econ ? Number(player.econ).toFixed(1) : '—', color: 'text-emerald-300' },
+                      { label: 'IMP', val: `${impact}`, color: 'text-fuchsia-300' },
                     ].map((s) => `
-                      <div class="p-2.5 rounded-xl bg-slate-950/75 border border-white/10 text-center">
-                        <div class="text-[9px] font-extrabold uppercase tracking-wider text-slate-400">${s.label}</div>
-                        <div class="font-display text-lg sm:text-xl font-bold mt-0.5 ${s.color}">${s.val}</div>
+                      <div class="py-1 px-1.5 rounded-lg bg-slate-950/80 border border-white/10 text-center">
+                        <div class="text-[8px] font-extrabold uppercase tracking-wider text-slate-400">${s.label}</div>
+                        <div class="font-display text-sm sm:text-base font-bold leading-tight ${s.color}">${s.val}</div>
                       </div>
                     `).join('')}
                   </div>
 
-                  <!-- Animated Impact Power Bar -->
-                  <div>
-                    <div class="flex items-center justify-between text-[11px] font-bold mb-1">
-                      <span class="uppercase tracking-wider text-slate-400">IPL Broadcast Impact Rating</span>
-                      <span class="text-amber-300">${impact} / 100</span>
-                    </div>
-                    <div class="w-full h-2 rounded-full bg-slate-900 overflow-hidden border border-white/10">
-                      <div class="h-full rounded-full bg-gradient-to-r from-sky-400 via-amber-400 to-rose-500 transition-all duration-700" style="width:${impact}%"></div>
-                    </div>
+                  <!-- Slim Impact Progress Bar -->
+                  <div class="w-full h-1.5 rounded-full bg-slate-900 overflow-hidden border border-white/10">
+                    <div class="h-full rounded-full bg-gradient-to-r from-sky-400 via-amber-400 to-rose-500 transition-all duration-700" style="width:${impact}%"></div>
                   </div>
                 </div>
               </div>
 
-              <!-- Current Bid & Leading Franchise Banner -->
-              <div class="relative z-10 mt-5 pt-4 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <div class="text-[11px] font-extrabold uppercase tracking-[0.2em] text-slate-400">
-                    ${leadTeam ? 'CURRENT HIGHEST BID' : 'OPENING BASE PRICE'}
-                  </div>
-                  <div class="font-display text-4xl sm:text-6xl font-bold tracking-wide text-amber-300 leading-none mt-1 ${recentBidPop ? 'animate-bid-pop' : ''}">
-                    ${formatINR(RoomState.currentBid)}
-                  </div>
-                </div>
-
-                <!-- Leading Franchise Badge -->
-                <div class="flex items-center gap-3 px-4 py-3 rounded-2xl border min-w-[220px]" style="background:${leadTeam ? leadTeam.primary + '25' : 'rgba(15,23,42,0.8)'}; border-color:${leadTeam ? leadTeam.primary : 'rgba(255,255,255,0.12)'}">
-                  <div class="text-3xl">${leadTeam ? leadTeam.emoji : '🔨'}</div>
-                  <div>
-                    <div class="text-[10px] font-extrabold uppercase tracking-widest text-slate-300">
-                      ${leadTeam ? 'LEADING FRANCHISE' : 'NO BIDS YET'}
-                    </div>
-                    <div class="font-display text-xl font-bold uppercase text-white leading-tight">
-                      ${leadTeam ? `${leadTeam.name}` : 'Awaiting Opening Paddle'}
-                    </div>
-                    ${leadTeam ? `<div class="text-[11px] text-amber-200 font-semibold">Manager: ${escapeHtml(leadTeam.managerName)}</div>` : ''}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <!-- DEDICATED "RAISE MY PADDLE" HERO BAR (FOR ONLINE TEAM MANAGERS) -->
-            ${myTeam ? `
-              <div class="glass-panel rounded-3xl p-4 sm:p-5 border" style="border-color:${myTeam.primary}66">
-                <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                  <div class="flex items-center gap-3">
-                    <div class="w-12 h-12 rounded-2xl flex items-center justify-center text-2xl border border-white/15 shrink-0" style="background:${myTeam.primary}30">
-                      ${myTeam.emoji}
-                    </div>
+              <!-- Row 3: Live Bid Price + Leading Franchise + INTEGRATED COMPACT BID BUTTONS -->
+              <div class="relative z-10 mt-3 pt-3 border-t border-white/10 flex flex-col gap-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <!-- Current Bid -->
+                  <div class="flex items-baseline gap-2.5">
                     <div>
-                      <div class="text-xs font-bold uppercase tracking-wider text-slate-300">Your Franchise Paddle • ${myTeam.short}</div>
-                      <div class="text-sm font-bold text-white">
-                        Purse Left: <span class="text-amber-300">${formatINR(myTeam.purse)}</span> •
-                        Squad: <span class="text-sky-300">${myTeam.squad.length}/25</span> •
-                        RTM: <span class="text-fuchsia-300">${myTeam.rtmLeft}</span>
+                      <div class="text-[9px] font-extrabold uppercase tracking-[0.18em] text-slate-400">
+                        ${leadTeam ? 'CURRENT HIGHEST BID' : 'OPENING BASE PRICE'}
+                      </div>
+                      <div class="font-display text-3xl sm:text-4xl font-bold tracking-wide text-amber-300 leading-none ${recentBidPop ? 'animate-bid-pop' : ''}">
+                        ${formatINR(RoomState.currentBid)}
                       </div>
                     </div>
                   </div>
 
-                  <div class="flex flex-wrap items-center gap-2">
-                    <button
-                      data-bid-team="${myTeam.id}"
-                      data-bid-jump="0"
-                      ${myCanBid ? '' : 'disabled'}
-                      class="flex-1 sm:flex-none px-6 py-3.5 rounded-2xl font-display text-xl font-bold uppercase tracking-wider transition ${
-                        myCanBid
-                          ? 'paddle-btn-glow text-slate-950 bg-gradient-to-r from-amber-400 via-yellow-300 to-amber-400 hover:brightness-110 active:scale-95'
-                          : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
-                      }"
-                    >
-                      ${RoomState.leadingTeamId === myTeam.id ? '✓ YOU LEAD' : `✋ RAISE PADDLE (${formatINR(nextRequiredBid)})`}
-                    </button>
-                    <button
-                      data-bid-team="${myTeam.id}"
-                      data-bid-jump="50"
-                      ${myCanBid && myTeam.purse >= (RoomState.leadingTeamId ? RoomState.currentBid + 50 : player.basePrice + 50) ? '' : 'disabled'}
-                      class="px-3.5 py-3.5 rounded-2xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-amber-400/35 text-amber-300 text-xs font-extrabold uppercase transition"
-                    >+₹50L</button>
-                    <button
-                      data-bid-team="${myTeam.id}"
-                      data-bid-jump="100"
-                      ${myCanBid && myTeam.purse >= (RoomState.leadingTeamId ? RoomState.currentBid + 100 : player.basePrice + 100) ? '' : 'disabled'}
-                      class="px-3.5 py-3.5 rounded-2xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-rose-400/35 text-rose-300 text-xs font-extrabold uppercase transition"
-                    >+₹1 Cr</button>
+                  <!-- Compact Leading Franchise Pill -->
+                  <div class="flex items-center gap-2 px-3 py-1.5 rounded-xl border" style="background:${leadTeam ? leadTeam.primary + '25' : 'rgba(15,23,42,0.8)'}; border-color:${leadTeam ? leadTeam.primary : 'rgba(255,255,255,0.12)'}">
+                    <span class="text-xl">${leadTeam ? leadTeam.emoji : '🔨'}</span>
+                    <div>
+                      <div class="text-[9px] font-extrabold uppercase tracking-widest text-slate-300 leading-none">
+                        ${leadTeam ? 'LEADING' : 'NO BIDS YET'}
+                      </div>
+                      <div class="font-display text-sm sm:text-base font-bold uppercase text-white leading-tight">
+                        ${leadTeam ? `${leadTeam.short} • ${escapeHtml(leadTeam.managerName)}` : 'Waiting for Paddle'}
+                      </div>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ` : ''}
 
-            <!-- HOST AUCTIONEER COMMAND DECK -->
+                <!-- INTEGRATED COMPACT AUCTION BID BAR (Shows right inside Player Details card!) -->
+                ${myTeam ? `
+                  <div class="p-2.5 rounded-xl bg-slate-950/85 border flex flex-col sm:flex-row sm:items-center justify-between gap-2" style="border-color:${myTeam.primary}66">
+                    <div class="flex items-center justify-between sm:justify-start gap-2 text-[11px]">
+                      <span class="font-bold text-white flex items-center gap-1">
+                        <span>${myTeam.emoji}</span> ${myTeam.short}
+                      </span>
+                      <span class="text-amber-300 font-bold">Purse: ${formatINR(myTeam.purse)}</span>
+                      <span class="text-slate-400 hidden sm:inline">• Safe Max: <strong class="text-emerald-300">${formatINR(myMaxSafe)}</strong></span>
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <button
+                        data-bid-team="${myTeam.id}"
+                        data-bid-jump="0"
+                        ${myCanBid ? '' : 'disabled'}
+                        class="flex-1 sm:flex-none px-3.5 py-1.5 rounded-lg font-display text-sm font-bold uppercase tracking-wider transition ${
+                          myCanBid
+                            ? 'paddle-btn-glow text-slate-950 bg-gradient-to-r from-amber-400 via-yellow-300 to-amber-400 hover:brightness-110 active:scale-95'
+                            : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
+                        }"
+                      >
+                        ${RoomState.leadingTeamId === myTeam.id ? '✓ LEADING' : `✋ BID ${formatINR(nextRequiredBid)}`}
+                      </button>
+                      <button
+                        data-bid-team="${myTeam.id}"
+                        data-bid-jump="25"
+                        ${myCanBid && myTeam.purse >= (RoomState.leadingTeamId ? RoomState.currentBid + 25 : player.basePrice + 25) ? '' : 'disabled'}
+                        class="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 border border-sky-400/35 text-sky-300 text-[11px] font-extrabold transition"
+                      >+25L</button>
+                      <button
+                        data-bid-team="${myTeam.id}"
+                        data-bid-jump="50"
+                        ${myCanBid && myTeam.purse >= (RoomState.leadingTeamId ? RoomState.currentBid + 50 : player.basePrice + 50) ? '' : 'disabled'}
+                        class="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 border border-amber-400/35 text-amber-300 text-[11px] font-extrabold transition"
+                      >+50L</button>
+                      <button
+                        data-bid-team="${myTeam.id}"
+                        data-bid-jump="100"
+                        ${myCanBid && myTeam.purse >= (RoomState.leadingTeamId ? RoomState.currentBid + 100 : player.basePrice + 100) ? '' : 'disabled'}
+                        class="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 border border-rose-400/35 text-rose-300 text-[11px] font-extrabold transition"
+                      >+1Cr</button>
+                      <button
+                        data-pass-team="${myTeam.id}"
+                        ${RoomState.stageBanner || RoomState.leadingTeamId === myTeam.id || myPassed ? 'disabled' : ''}
+                        class="px-2 py-1.5 rounded-lg border text-[11px] font-bold transition ${
+                          myPassed
+                            ? 'bg-rose-500/20 border-rose-400/50 text-rose-300'
+                            : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300 disabled:opacity-35'
+                        }"
+                      >${myPassed ? 'OUT ✓' : 'Pass'}</button>
+                    </div>
+                  </div>
+                ` : ''}
+
+                <!-- Compact Live Reactions + Up-Next Preview Bar -->
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div class="flex items-center gap-1">
+                    <span class="text-[9px] font-bold uppercase tracking-wider text-slate-500 mr-0.5">REACT:</span>
+                    ${['🔥', '💰', '😱', '👏', '😂', '🔨'].map((em) => `
+                      <button data-react-emoji="${em}" class="w-7 h-7 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-700/80 text-sm flex items-center justify-center active:scale-90 transition">
+                        ${em}
+                      </button>
+                    `).join('')}
+                  </div>
+
+                  ${upNext.length > 0 ? `
+                    <div class="flex items-center gap-1.5 text-[10px] text-slate-400 overflow-x-auto">
+                      <span class="font-extrabold uppercase text-amber-400/90 shrink-0">UP NEXT:</span>
+                      ${upNext.map((np) => `
+                        <button data-view-player="${escapeHtml(np.id)}" class="px-2 py-0.5 rounded-md bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-200 whitespace-nowrap transition">
+                          ${escapeHtml(np.name)} <span class="text-amber-300">(${formatINR(np.basePrice)})</span>
+                        </button>
+                      `).join('')}
+                    </div>
+                  ` : ''}
+                </div>
+              </div>
+            </div>
+
+            <!-- COMPACT HOST AUCTIONEER COMMAND DECK -->
             ${LocalUI.isHost ? `
-              <div class="glass-panel rounded-3xl p-4 sm:p-5 border border-amber-400/30">
-                <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-                  <div class="text-xs font-extrabold uppercase tracking-widest text-amber-300">👑 HOST AUCTIONEER COMMAND DECK</div>
-                  <label class="inline-flex items-center gap-2 text-xs font-bold text-slate-300 cursor-pointer">
-                    <input id="chkAutoAdvance" type="checkbox" ${RoomState.autoAdvance ? 'checked' : ''} class="accent-amber-400 w-4 h-4 rounded" />
+              <div class="glass-panel rounded-2xl p-3 border border-amber-400/30">
+                <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <div class="text-[11px] font-extrabold uppercase tracking-widest text-amber-300">👑 HOST COMMAND DECK</div>
+                  <label class="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-300 cursor-pointer">
+                    <input id="chkAutoAdvance" type="checkbox" ${RoomState.autoAdvance ? 'checked' : ''} class="accent-amber-400 w-3.5 h-3.5 rounded" />
                     Auto-Next (4s)
                   </label>
                 </div>
 
-                <div class="flex flex-wrap gap-2">
-                  <button id="btnHostToggleTimer" class="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold text-white transition">
-                    ${RoomState.timerRunning ? '⏸ Pause Clock' : '▶ Resume Clock'}
+                <div class="flex flex-wrap gap-1.5">
+                  <button id="btnHostToggleTimer" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-bold text-white transition">
+                    ${RoomState.timerRunning ? '⏸ Pause' : '▶ Resume'}
                   </button>
-                  <button id="btnHostHammer" ${RoomState.stageBanner ? 'disabled' : ''} class="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 disabled:opacity-40 text-slate-950 text-xs font-extrabold uppercase transition">
-                    🔨 ${RoomState.leadingTeamId ? 'Hammer SOLD' : 'Mark UNSOLD'}
+                  <button id="btnHostHammer" ${RoomState.stageBanner ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 disabled:opacity-40 text-slate-950 text-[11px] font-extrabold uppercase transition">
+                    🔨 ${RoomState.leadingTeamId ? 'SOLD' : 'UNSOLD'}
                   </button>
-                  <button id="btnHostNextPlayer" class="px-4 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold uppercase transition">
-                    ⏭ Next Player
+                  <button id="btnHostNextPlayer" class="px-2.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-[11px] font-extrabold uppercase transition">
+                    ⏭ Next
                   </button>
-                  <button id="btnHostUndoBid" ${RoomState.bidHistory.length === 0 || RoomState.stageBanner ? 'disabled' : ''} class="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-600 text-xs font-bold text-amber-200 transition">
-                    ↩ Undo Bid
+                  <button id="btnHostUndoBid" ${RoomState.bidHistory.length === 0 || RoomState.stageBanner ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-600 text-[11px] font-bold text-amber-200 transition">
+                    ↩ Undo
                   </button>
-                  <button id="btnAcceleratedRound" class="px-4 py-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/50 text-amber-200 text-xs font-bold transition">
-                    ⚡ Accelerated Round
+                  <button id="btnAcceleratedRound" class="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/50 text-amber-200 text-[11px] font-bold transition">
+                    ⚡ Accelerated
                   </button>
-                  <button id="btnFinishAuction" class="px-4 py-2.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/50 text-rose-200 text-xs font-bold transition ml-auto">
-                    🏁 Finish Auction
+                  <button id="btnFinishAuction" class="px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/50 text-rose-200 text-[11px] font-bold transition ml-auto">
+                    🏁 Finish
                   </button>
                 </div>
 
-                <!-- Interactive RTM Execution Bar -->
+                <!-- Compact RTM Execution Bar -->
                 ${rtmTeams.length > 0 && !RoomState.stageBanner ? `
-                  <div class="mt-3 pt-3 border-t border-white/10 flex flex-wrap items-center gap-2">
-                    <span class="text-[11px] font-extrabold uppercase tracking-wider text-fuchsia-300">🟣 RTM Match (${formatINR(RoomState.currentBid)}):</span>
+                  <div class="mt-2 pt-2 border-t border-white/10 flex flex-wrap items-center gap-1.5">
+                    <span class="text-[10px] font-extrabold uppercase tracking-wider text-fuchsia-300">🟣 RTM (${formatINR(RoomState.currentBid)}):</span>
                     ${rtmTeams.map((t) => `
-                      <button data-rtm-team="${t.id}" class="px-3 py-1.5 rounded-xl bg-fuchsia-500/20 hover:bg-fuchsia-500/40 border border-fuchsia-400/50 text-fuchsia-200 text-xs font-bold transition">
-                        ${t.emoji} ${t.short} (${t.rtmLeft} left)
+                      <button data-rtm-team="${t.id}" class="px-2 py-1 rounded-lg bg-fuchsia-500/20 hover:bg-fuchsia-500/40 border border-fuchsia-400/50 text-fuchsia-200 text-[10px] font-bold transition">
+                        ${t.emoji} ${t.short} (${t.rtmLeft})
                       </button>
                     `).join('')}
                   </div>
@@ -2554,44 +2874,51 @@
             ` : ''}
           </div>
 
-          <!-- RIGHT SIDEBAR: ACTIVE FRANCHISE PADDLES & LIVE BID HISTORY -->
-          <div class="xl:col-span-4 flex flex-col gap-4">
-            <!-- Active Teams Purse & Quick-Bid Board -->
-            <div class="glass-panel rounded-3xl p-4">
-              <div class="flex items-center justify-between mb-3">
-                <h3 class="font-display text-xl font-bold uppercase tracking-wide text-white">🏟️ Franchise Purses (${activeTeams.length})</h3>
-                <span class="text-[11px] text-slate-400">${LocalUI.isHost ? 'Host can tap to bid' : 'Live Sync'}</span>
+          <!-- RIGHT SIDEBAR: COMPACT FRANCHISE PURSES + ROLE BALANCE + LIVE BID LADDER -->
+          <div class="xl:col-span-4 flex flex-col gap-3">
+            <!-- Active Teams Purse & Role Balance Board -->
+            <div class="glass-panel rounded-2xl p-3.5">
+              <div class="flex items-center justify-between mb-2.5">
+                <h3 class="font-display text-lg font-bold uppercase tracking-wide text-white">🏟️ Franchises (${activeTeams.length})</h3>
+                <span class="text-[10px] text-slate-400">${LocalUI.isHost ? 'Tap team to bid' : 'Live Sync'}</span>
               </div>
-              <div class="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+              <div class="space-y-1.5 max-h-[340px] overflow-y-auto pr-1">
                 ${activeTeams.map((t) => {
                   const isLeading = RoomState.leadingTeamId === t.id;
+                  const isPassed = passedList.includes(t.id);
+                  const rc = getTeamRoleCounts(t);
                   const canHostClick = LocalUI.isHost && !RoomState.stageBanner && !isLeading && t.purse >= nextRequiredBid;
                   return `
                     <div
                       ${canHostClick ? `data-bid-team="${t.id}" data-bid-jump="0"` : ''}
-                      class="flex items-center justify-between p-2.5 rounded-2xl border transition ${
+                      class="flex items-center justify-between p-2 rounded-xl border transition ${
                         isLeading
                           ? 'ring-2 ring-amber-400 bg-amber-500/15 border-amber-400'
-                          : canHostClick
-                            ? 'bg-slate-900/75 border-slate-700/80 hover:border-amber-400/60 cursor-pointer active:scale-[0.99]'
-                            : 'bg-slate-900/50 border-slate-800'
+                          : isPassed
+                            ? 'bg-slate-950/60 border-rose-500/25 opacity-60'
+                            : canHostClick
+                              ? 'bg-slate-900/75 border-slate-700/80 hover:border-amber-400/60 cursor-pointer active:scale-[0.99]'
+                              : 'bg-slate-900/50 border-slate-800'
                       }"
                     >
-                      <div class="flex items-center gap-2.5 min-w-0">
-                        <div class="w-9 h-9 rounded-xl flex items-center justify-center text-lg shrink-0" style="background:${t.primary}30; border:1px solid ${t.primary}66;">
+                      <div class="flex items-center gap-2 min-w-0">
+                        <div class="w-8 h-8 rounded-lg flex items-center justify-center text-base shrink-0" style="background:${t.primary}30; border:1px solid ${t.primary}66;">
                           ${t.emoji}
                         </div>
                         <div class="min-w-0">
-                          <div class="flex items-center gap-1.5">
-                            <span class="font-display text-base font-bold text-white">${t.short}</span>
-                            ${isLeading ? '<span class="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 text-[9px] font-black uppercase">LEAD</span>' : ''}
+                          <div class="flex items-center gap-1">
+                            <span class="font-display text-sm font-bold text-white">${t.short}</span>
+                            ${isLeading ? '<span class="px-1 py-0.5 rounded bg-amber-400 text-slate-950 text-[8px] font-black uppercase">LEAD</span>' : ''}
+                            ${isPassed ? '<span class="px-1 py-0.5 rounded bg-rose-500/25 text-rose-300 text-[8px] font-black uppercase">OUT</span>' : ''}
                           </div>
-                          <div class="text-[11px] text-slate-400 truncate">${escapeHtml(t.managerName)} • ${t.squad.length} Players</div>
+                          <div class="text-[10px] text-slate-400 truncate">
+                            ${escapeHtml(t.managerName)} • <span class="text-slate-300">B:${rc.BAT} AR:${rc.AR} WK:${rc.WK} BW:${rc.BWL}</span>
+                          </div>
                         </div>
                       </div>
                       <div class="text-right shrink-0">
-                        <div class="font-display text-base font-bold text-amber-300">${formatINR(t.purse)}</div>
-                        <div class="text-[10px] text-fuchsia-300">RTM: ${t.rtmLeft}</div>
+                        <div class="font-display text-sm font-bold text-amber-300 leading-none">${formatINR(t.purse)}</div>
+                        <div class="text-[9px] text-fuchsia-300 mt-0.5">${t.squad.length}/25 • RTM:${t.rtmLeft}</div>
                       </div>
                     </div>
                   `;
@@ -2599,23 +2926,23 @@
               </div>
             </div>
 
-            <!-- Live Bid War History -->
-            <div class="glass-panel rounded-3xl p-4 flex-1">
-              <h3 class="font-display text-lg font-bold uppercase tracking-wide text-white mb-2.5">⚡ Live Bid Ladder</h3>
+            <!-- Compact Live Bid War History -->
+            <div class="glass-panel rounded-2xl p-3.5 flex-1">
+              <h3 class="font-display text-base font-bold uppercase tracking-wide text-white mb-2">⚡ Live Bid Ladder</h3>
               ${RoomState.bidHistory.length === 0 ? `
-                <div class="text-xs text-slate-500 py-6 text-center">No bids placed on ${escapeHtml(player.name)} yet.</div>
+                <div class="text-[11px] text-slate-500 py-4 text-center">No bids placed on ${escapeHtml(player.name)} yet.</div>
               ` : `
-                <div class="space-y-1.5 max-h-[220px] overflow-y-auto pr-1">
+                <div class="space-y-1 max-h-[190px] overflow-y-auto pr-1">
                   ${[...RoomState.bidHistory].reverse().map((b, idx) => {
                     const t = RoomState.teams[b.teamId];
                     return `
-                      <div class="flex items-center justify-between px-3 py-2 rounded-xl text-xs ${idx === 0 ? 'bg-amber-500/20 border border-amber-400/40 font-bold' : 'bg-slate-900/60 border border-slate-800/80'}">
-                        <span class="flex items-center gap-2">
+                      <div class="flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[11px] ${idx === 0 ? 'bg-amber-500/20 border border-amber-400/40 font-bold' : 'bg-slate-900/60 border border-slate-800/80'}">
+                        <span class="flex items-center gap-1.5">
                           <span>${t?.emoji || '🏏'}</span>
                           <span class="text-white">${t?.short || b.teamId}</span>
-                          <span class="text-slate-400 text-[11px]">(${escapeHtml(b.managerName)})</span>
+                          <span class="text-slate-400 text-[10px]">(${escapeHtml(b.managerName)})</span>
                         </span>
-                        <span class="font-display text-sm text-amber-300">${formatINR(b.amount)}</span>
+                        <span class="font-display text-xs text-amber-300">${formatINR(b.amount)}</span>
                       </div>
                     `;
                   }).join('')}
@@ -2756,7 +3083,7 @@
                           <span class="text-slate-400 ml-1">(${escapeHtml(s.role)})</span>
                           ${s.rtmUsed ? '<span class="ml-1 text-fuchsia-300 font-bold">RTM</span>' : ''}
                         </span>
-                        <span class="font-display text-sm font-bold text-emerald-300 shrink-0">${formatINR(s.price)}</span>
+                        <span class="font-display text-sm font-bold text-amber-300 shrink-0">${formatINR(s.price)}</span>
                       </button>
                     `).join('')}
                   </div>
@@ -2768,16 +3095,106 @@
       `;
     }
 
-    // ---- LIVE FEED LOG TAB ----
+    // ---- BROADCAST LOG / FEED TAB ----
     function renderLogTab() {
       return `
-        <div class="glass-panel rounded-3xl p-5 max-w-3xl mx-auto">
-          <h2 class="font-display text-2xl font-bold uppercase text-white mb-4">📡 Pulak Kendra Live Broadcast Log</h2>
-          <div class="space-y-2 max-h-[65vh] overflow-y-auto pr-1">
-            ${RoomState.recentLog.map((l) => `
-              <div class="flex items-start gap-3 px-3.5 py-2.5 rounded-xl bg-slate-900/70 border border-slate-800 text-xs sm:text-sm">
-                <span class="font-mono text-[11px] text-amber-400 shrink-0 mt-0.5">${escapeHtml(l.time)}</span>
-                <span class="text-slate-200">${escapeHtml(l.text)}</span>
+        <div class="glass-panel rounded-3xl p-4 sm:p-6 max-w-4xl mx-auto">
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="font-display text-2xl font-bold uppercase text-white">📡 Live Broadcast Feed</h2>
+            <span class="text-xs text-slate-400">${RoomState.recentLog.length} events</span>
+          </div>
+          ${RoomState.recentLog.length === 0 ? `
+            <div class="text-sm text-slate-500 py-8 text-center">No broadcast events recorded yet.</div>
+          ` : `
+            <div class="space-y-2 max-h-[65vh] overflow-y-auto pr-1">
+              ${RoomState.recentLog.map((entry) => `
+                <div class="flex items-start gap-3 px-3.5 py-2.5 rounded-xl bg-slate-900/80 border border-slate-800 text-xs sm:text-sm">
+                  <span class="font-mono text-[11px] text-amber-300/90 shrink-0 mt-0.5">${escapeHtml(entry.time)}</span>
+                  <span class="text-slate-200">${escapeHtml(entry.text)}</span>
+                </div>
+              `).join('')}
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    // ---- SCREEN 4: OFFICIAL AUCTION SUMMARY ----
+    function renderSummaryScreen() {
+      const activeTeams = FRANCHISES.map((f) => RoomState.teams[f.id]).filter((t) => Boolean(t.claimedBy));
+      const soldPlayers = RoomState.players.filter((p) => p.status === 'sold');
+      const topBuy = soldPlayers.reduce((best, p) => (!best || p.soldPrice > best.soldPrice ? p : best), null);
+      const topBuyTeam = topBuy?.soldTo ? RoomState.teams[topBuy.soldTo] : null;
+      const totalSpent = soldPlayers.reduce((sum, p) => sum + (p.soldPrice || 0), 0);
+
+      return `
+        <div class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-6 sm:py-8 flex flex-col gap-5">
+          <header class="glass-panel rounded-3xl p-5 sm:p-6 text-center border border-amber-400/35">
+            <div class="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-amber-500/15 border border-amber-400/40 text-amber-300 text-xs font-bold uppercase tracking-widest mb-3">
+              🏆 OFFICIAL AUCTION VERDICT • ROOM ${escapeHtml(RoomState.roomCode)}
+            </div>
+            <h1 class="font-display text-4xl sm:text-6xl font-bold uppercase tracking-wider text-transparent bg-clip-text bg-gradient-to-r from-amber-300 via-white to-amber-400">
+              PULAK KENDRA AUCTION COMPLETE
+            </h1>
+            <div class="mt-4 flex flex-wrap justify-center gap-3">
+              <div class="px-4 py-2 rounded-2xl bg-slate-900/85 border border-slate-800">
+                <div class="text-[10px] uppercase text-slate-400 font-bold">Total Players Sold</div>
+                <div class="font-display text-2xl font-bold text-emerald-300">${soldPlayers.length}</div>
+              </div>
+              <div class="px-4 py-2 rounded-2xl bg-slate-900/85 border border-slate-800">
+                <div class="text-[10px] uppercase text-slate-400 font-bold">Total Purse Spent</div>
+                <div class="font-display text-2xl font-bold text-amber-300">${formatINR(totalSpent)}</div>
+              </div>
+              ${topBuy ? `
+                <div class="px-4 py-2 rounded-2xl bg-slate-900/85 border border-amber-400/40">
+                  <div class="text-[10px] uppercase text-amber-300 font-bold">💎 Most Expensive Buy</div>
+                  <div class="font-display text-xl font-bold text-white">${escapeHtml(topBuy.name)} (${topBuyTeam?.short || ''}) — ${formatINR(topBuy.soldPrice)}</div>
+                </div>
+              ` : ''}
+            </div>
+
+            <div class="mt-5 flex flex-wrap justify-center gap-2.5">
+              <button id="btnCopySummary" class="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-yellow-400 text-slate-950 font-display text-base font-bold uppercase tracking-wider shadow-lg hover:brightness-110 transition">
+                📋 Copy Final Squads Report
+              </button>
+              <button id="btnLeaveRoom" class="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-display text-base font-bold uppercase tracking-wider transition">
+                🏠 Back to Home
+              </button>
+            </div>
+          </header>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            ${activeTeams.map((t) => `
+              <div class="glass-panel rounded-3xl p-4 border-t-4" style="border-top-color:${t.primary}">
+                <div class="flex items-center justify-between mb-3">
+                  <div class="flex items-center gap-2.5">
+                    <span class="text-2xl">${t.emoji}</span>
+                    <div>
+                      <div class="font-display text-xl font-bold uppercase text-white leading-none">${t.name}</div>
+                      <div class="text-xs text-slate-400 mt-0.5">Mgr: ${escapeHtml(t.managerName)}</div>
+                    </div>
+                  </div>
+                  <div class="text-right">
+                    <div class="font-display text-lg font-bold text-amber-300">${formatINR(t.purse)}</div>
+                    <div class="text-[10px] text-slate-400">${t.squad.length} Signed</div>
+                  </div>
+                </div>
+                ${t.squad.length === 0 ? `
+                  <div class="text-xs text-slate-500 py-4 text-center border border-dashed border-slate-800 rounded-xl">No players signed</div>
+                ` : `
+                  <div class="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                    ${t.squad.map((s) => `
+                      <button data-view-player="${escapeHtml(s.id)}" class="w-full text-left flex items-center justify-between px-3 py-2 rounded-xl bg-slate-900/75 hover:bg-slate-800 border border-slate-800 text-xs transition">
+                        <span class="truncate pr-2">
+                          <strong class="text-white">${escapeHtml(s.name)}</strong>
+                          <span class="text-slate-400 ml-1">(${escapeHtml(s.role)})</span>
+                          ${s.rtmUsed ? '<span class="ml-1 text-fuchsia-300 font-bold">RTM</span>' : ''}
+                        </span>
+                        <span class="font-display text-sm font-bold text-amber-300 shrink-0">${formatINR(s.price)}</span>
+                      </button>
+                    `).join('')}
+                  </div>
+                `}
               </div>
             `).join('')}
           </div>
@@ -2785,77 +3202,61 @@
       `;
     }
 
-    // ---- SCREEN 4: FINAL AUCTION SUMMARY ----
-    function renderSummaryScreen() {
-      const activeTeams = FRANCHISES.map((f) => RoomState.teams[f.id]).filter((t) => Boolean(t.claimedBy));
-      const soldPlayers = RoomState.players.filter((p) => p.status === 'sold').sort((a, b) => b.soldPrice - a.soldPrice);
-      const topBuy = soldPlayers[0];
-
-      return `
-        <div class="flex-1 max-w-7xl w-full mx-auto px-4 py-8">
-          <div class="glass-panel rounded-3xl p-6 sm:p-8 text-center mb-6 border border-amber-400/40">
-            <div class="inline-block px-4 py-1 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-300 text-xs font-bold uppercase tracking-widest mb-3">
-              🏆 OFFICIAL FINAL RESULTS
-            </div>
-            <h1 class="font-display text-4xl sm:text-6xl font-bold uppercase text-transparent bg-clip-text bg-gradient-to-r from-amber-300 via-white to-amber-400">
-              PULAK KENDRA AUCTION SUMMARY
-            </h1>
-            ${topBuy ? `
-              <p class="mt-3 text-sm sm:text-lg text-slate-200">
-                💎 Most Expensive Signing: <strong class="text-amber-300">${escapeHtml(topBuy.name)}</strong> —
-                <strong class="text-emerald-300">${formatINR(topBuy.soldPrice)}</strong>
-                (${RoomState.teams[topBuy.soldTo]?.name || ''})
-              </p>
-            ` : ''}
-            <div class="flex flex-wrap justify-center gap-3 mt-6">
-              <button id="btnCopySummary" class="px-6 py-3 rounded-2xl bg-gradient-to-r from-amber-400 to-yellow-300 text-slate-950 font-display text-lg font-bold uppercase tracking-wider shadow-lg hover:brightness-110">
-                📋 Copy Full Squads Report
-              </button>
-              <button id="btnLeaveRoom" class="px-6 py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-display text-lg font-bold uppercase tracking-wider">
-                🏟️ Back to Home
-              </button>
-            </div>
-          </div>
-
-          ${renderSquadsTab(activeTeams)}
-        </div>
-      `;
-    }
-
     // ---------------------------
-    // 13. MODALS: FULL PLAYER DETAILS MODAL + CUSTOM ROSTER STUDIO MODAL
+    // 13. MODALS RENDERER (PLAYER DETAILS, CUSTOM ROSTER STUDIO, CONFIRM)
     // ---------------------------
     function renderModals() {
       const mRoot = document.getElementById('modalRoot');
+      if (!mRoot) return;
       let html = '';
 
-      // 1. Full Player Profile Details Modal
+      // 1. Full Player Profile Details Modal (Compact Image + Live Timer & Direct Bid Bar if currently on Stage!)
       if (LocalUI.playerDetailId) {
         const p = findPlayerById(LocalUI.playerDetailId);
         if (p) {
           const impact = computeImpactScore(p);
           const soldTeam = p.soldTo ? RoomState.teams[p.soldTo] : null;
+          const activeLivePlayer = RoomState.phase === 'live' ? RoomState.players[RoomState.currentIndex] : null;
+          const isCurrentlyLive = Boolean(activeLivePlayer && activeLivePlayer.id === p.id && !RoomState.stageBanner);
+          const leadTeam = RoomState.leadingTeamId ? RoomState.teams[RoomState.leadingTeamId] : null;
+          const myTeamId = getMyTeamId();
+          const myTeam = myTeamId ? RoomState.teams[myTeamId] : null;
+          const nextInc = RoomState.leadingTeamId ? getNextIncrement(RoomState.currentBid) : 0;
+          const nextReqBid = RoomState.leadingTeamId ? RoomState.currentBid + nextInc : p.basePrice;
+          const modalCanBid = Boolean(
+            isCurrentlyLive && myTeam && RoomState.leadingTeamId !== myTeam.id && myTeam.purse >= nextReqBid && myTeam.squad.length < 25
+          );
+
           html += `
-            <div class="fixed inset-0 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4" id="backdropPlayerDetail">
-              <div class="holo-card rounded-3xl max-w-2xl w-full p-5 sm:p-6 relative animate-walk-in max-h-[90vh] overflow-y-auto">
-                <button id="btnClosePlayerDetail" class="absolute top-4 right-4 w-9 h-9 rounded-full bg-slate-800 hover:bg-slate-700 text-white font-bold z-20">✕</button>
-                <div class="grid grid-cols-1 sm:grid-cols-12 gap-5 items-center relative z-10">
-                  <div class="sm:col-span-5">
-                    <div data-photo-slot="${escapeHtml(p.id)}" data-primary="${soldTeam?.primary || '#f59e0b'}" class="aspect-square rounded-2xl overflow-hidden border border-white/15 skeleton-shimmer"></div>
-                  </div>
-                  <div class="sm:col-span-7">
-                    <span class="inline-block px-2.5 py-0.5 rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[11px] font-bold uppercase">${escapeHtml(p.set)} Set</span>
-                    <h3 class="font-display text-3xl font-bold uppercase text-white mt-1">${escapeHtml(p.name)}</h3>
-                    <p class="text-xs font-bold text-sky-300 mt-0.5">${escapeHtml(p.role)} • ${escapeHtml(p.country)}</p>
-                    <p class="text-xs text-amber-200 mt-1">🎯 ${escapeHtml(p.style)}</p>
-                    <p class="text-xs text-slate-300 mt-2.5 leading-relaxed bg-slate-900/70 p-3 rounded-xl border border-white/5">${escapeHtml(p.bio)}</p>
-                    <div class="mt-3 text-xs font-bold">
+            <div class="fixed inset-0 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-3" id="backdropPlayerDetail">
+              <div class="holo-card rounded-2xl max-w-xl w-full p-4 sm:p-5 relative animate-walk-in max-h-[92vh] overflow-y-auto">
+                <button id="btnClosePlayerDetail" class="absolute top-3 right-3 w-7 h-7 rounded-full bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold z-20">✕</button>
+
+                <!-- Compact Photo + Full Identity Details -->
+                <div class="flex flex-row gap-3.5 items-start relative z-10 pr-6">
+                  <div class="w-24 h-28 sm:w-28 sm:h-32 shrink-0 rounded-xl overflow-hidden border border-white/15 skeleton-shimmer shadow-lg" data-photo-slot="${escapeHtml(p.id)}" data-primary="${soldTeam?.primary || '#f59e0b'}"></div>
+                  <div class="flex-1 min-w-0">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[10px] font-bold uppercase">${escapeHtml(p.set)} Set</span>
+                      ${isCurrentlyLive ? '<span class="px-2 py-0.5 rounded-md bg-rose-500/25 border border-rose-400 text-rose-200 text-[10px] font-extrabold uppercase animate-pulse">● LIVE ON STAGE</span>' : ''}
+                    </div>
+                    <h3 class="font-display text-2xl sm:text-3xl font-bold uppercase text-white mt-1 leading-none">${escapeHtml(p.name)}</h3>
+                    <p class="text-[11px] font-bold text-sky-300 mt-1">${escapeHtml(p.role)} • ${escapeHtml(p.country)}</p>
+                    <p class="text-[11px] text-amber-200 mt-0.5">🎯 ${escapeHtml(p.style)}</p>
+                    <div class="mt-1.5 text-[11px] font-bold">
                       Base: <span class="text-amber-300">${formatINR(p.basePrice)}</span>
-                      ${soldTeam ? ` • Sold to <span class="text-emerald-300">${soldTeam.emoji} ${soldTeam.name} (${formatINR(p.soldPrice)})</span>` : ''}
+                      ${soldTeam ? ` • Sold: <span class="text-emerald-300">${soldTeam.emoji} ${soldTeam.short} (${formatINR(p.soldPrice)})</span>` : ''}
                     </div>
                   </div>
                 </div>
-                <div class="grid grid-cols-3 sm:grid-cols-6 gap-2 mt-5 relative z-10">
+
+                <!-- Scout Bio -->
+                <p class="text-xs text-slate-300 mt-3 leading-relaxed bg-slate-900/70 p-2.5 rounded-xl border border-white/5 relative z-10">
+                  📝 ${escapeHtml(p.bio)}
+                </p>
+
+                <!-- 6-Metric Career Dashboard -->
+                <div class="grid grid-cols-3 sm:grid-cols-6 gap-1.5 mt-3 relative z-10">
                   ${[
                     { l: 'MATCHES', v: p.matches || 0 },
                     { l: 'RUNS', v: p.runs || 0 },
@@ -2864,12 +3265,65 @@
                     { l: 'ECON', v: p.econ ? Number(p.econ).toFixed(1) : '—' },
                     { l: 'IMPACT', v: `${impact}/99` },
                   ].map((x) => `
-                    <div class="p-2.5 rounded-xl bg-slate-900/80 border border-white/10 text-center">
-                      <div class="text-[9px] text-slate-400 font-bold">${x.l}</div>
-                      <div class="font-display text-lg font-bold text-white">${x.v}</div>
+                    <div class="p-2 rounded-lg bg-slate-900/80 border border-white/10 text-center">
+                      <div class="text-[8px] text-slate-400 font-bold">${x.l}</div>
+                      <div class="font-display text-sm sm:text-base font-bold text-white">${x.v}</div>
                     </div>
                   `).join('')}
                 </div>
+
+                <!-- LIVE AUCTION TIMER & BID BAR INSIDE PLAYER DETAILS MODAL -->
+                ${isCurrentlyLive ? `
+                  <div class="mt-3.5 p-3 rounded-xl bg-slate-950/90 border border-amber-400/45 relative z-10">
+                    <div class="flex items-center justify-between gap-2 mb-2.5">
+                      <div>
+                        <div class="text-[9px] font-extrabold uppercase tracking-wider text-slate-400">
+                          ${leadTeam ? `LEADING: ${leadTeam.emoji} ${leadTeam.short} (${escapeHtml(leadTeam.managerName)})` : 'OPENING BASE PRICE'}
+                        </div>
+                        <div class="font-display text-2xl font-bold text-amber-300 leading-none mt-0.5">${formatINR(RoomState.currentBid)}</div>
+                      </div>
+                      <div id="modalLiveTimerValue" class="px-2.5 py-1 rounded-lg border font-display text-base font-bold ${
+                        RoomState.timer <= 5
+                          ? 'bg-rose-500/25 border-rose-400 text-rose-300 animate-pulse'
+                          : 'bg-slate-900 border-amber-400/50 text-amber-300'
+                      }">${RoomState.timer}s</div>
+                    </div>
+                    ${myTeam ? `
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <button
+                          data-bid-team="${myTeam.id}"
+                          data-bid-jump="0"
+                          ${modalCanBid ? '' : 'disabled'}
+                          class="flex-1 px-3 py-1.5 rounded-lg font-display text-sm font-bold uppercase tracking-wider transition ${
+                            modalCanBid
+                              ? 'bg-gradient-to-r from-amber-400 to-yellow-300 text-slate-950 hover:brightness-110 active:scale-95'
+                              : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
+                          }"
+                        >
+                          ${RoomState.leadingTeamId === myTeam.id ? '✓ YOU LEAD' : `✋ BID ${formatINR(nextReqBid)}`}
+                        </button>
+                        <button
+                          data-bid-team="${myTeam.id}"
+                          data-bid-jump="50"
+                          ${modalCanBid && myTeam.purse >= (RoomState.leadingTeamId ? RoomState.currentBid + 50 : p.basePrice + 50) ? '' : 'disabled'}
+                          class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 border border-amber-400/40 text-amber-300 text-[11px] font-extrabold"
+                        >+50L</button>
+                        <button
+                          data-bid-team="${myTeam.id}"
+                          data-bid-jump="100"
+                          ${modalCanBid && myTeam.purse >= (RoomState.leadingTeamId ? RoomState.currentBid + 100 : p.basePrice + 100) ? '' : 'disabled'}
+                          class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 border border-rose-400/40 text-rose-300 text-[11px] font-extrabold"
+                        >+1Cr</button>
+                      </div>
+                    ` : '<div class="text-[11px] text-slate-400">Spectating live lot.</div>'}
+                  </div>
+                ` : LocalUI.isHost && RoomState.phase === 'live' && p.status !== 'sold' ? `
+                  <div class="mt-3.5 flex justify-end relative z-10">
+                    <button data-bring-live="${escapeHtml(p.id)}" class="px-3.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold uppercase">
+                      Bring to Live Stage ▶
+                    </button>
+                  </div>
+                ` : ''}
               </div>
             </div>
           `;
@@ -3043,6 +3497,21 @@
         };
       }
 
+      const btnCopyInvite = document.getElementById('btnCopyInviteLink');
+      if (btnCopyInvite) {
+        btnCopyInvite.onclick = () => {
+          const base = `${window.location.origin}${window.location.pathname}`;
+          const inviteUrl = base.startsWith('http') ? `${base}?room=${RoomState.roomCode}` : RoomState.roomCode;
+          safeCopyText(inviteUrl, `Invite link for Room ${RoomState.roomCode} copied! Send it on WhatsApp.`);
+        };
+      }
+
+      const btnRetrySync = document.getElementById('btnRetrySync');
+      if (btnRetrySync) btnRetrySync.onclick = () => Net.requestManualSync(true);
+
+      const btnRetrySyncBanner = document.getElementById('btnRetrySyncBanner');
+      if (btnRetrySyncBanner) btnRetrySyncBanner.onclick = () => Net.requestManualSync(true);
+
       const btnLeave = document.getElementById('btnLeaveRoom');
       if (btnLeave) {
         btnLeave.onclick = () => {
@@ -3068,6 +3537,14 @@
       document.querySelectorAll('[data-claim-team]').forEach((btn) => {
         btn.onclick = () => {
           const teamId = btn.getAttribute('data-claim-team');
+          if (!LocalUI.isHost && !LocalUI.syncedWithHost) {
+            showToast(`Still connecting to Host room ${LocalUI.roomCode}... retrying sync now!`, 'warn');
+            Net.requestManualSync(false);
+          }
+          if (!LocalUI.isHost) {
+            LocalUI.pendingClaimTeamId = teamId;
+            render();
+          }
           Net.sendAction({
             type: 'CLAIM_TEAM',
             clientId: CLIENT_ID,
@@ -3119,13 +3596,19 @@
         };
       });
 
-      const btnOpenStudio = document.getElementById('btnOpenRosterStudio');
-      if (btnOpenStudio) btnOpenStudio.onclick = () => { LocalUI.rosterStudioOpen = true; renderModals(); bindDynamicListeners(); };
-
       const btnStart = document.getElementById('btnStartAuction');
       if (btnStart) btnStart.onclick = hostStartAuction;
 
-      // Live Auction Tab Switching
+      const btnOpenStudio = document.getElementById('btnOpenRosterStudio');
+      if (btnOpenStudio) {
+        btnOpenStudio.onclick = () => {
+          LocalUI.rosterStudioOpen = true;
+          renderModals();
+          bindDynamicListeners();
+        };
+      }
+
+      // Auction Tab Switching
       document.querySelectorAll('[data-switch-tab]').forEach((btn) => {
         btn.onclick = () => {
           LocalUI.activeTab = btn.getAttribute('data-switch-tab');
@@ -3133,7 +3616,7 @@
         };
       });
 
-      // Bidding Buttons (Paddle + Host Franchise Click)
+      // Bidding Buttons (Paddle + Host Franchise Click + Player Details Modal Bid Buttons)
       document.querySelectorAll('[data-bid-team]').forEach((el) => {
         el.onclick = () => {
           const teamId = el.getAttribute('data-bid-team');
@@ -3144,6 +3627,22 @@
             jumpAmount,
             actorName: LocalUI.managerName,
           });
+        };
+      });
+
+      // Pass / Out Button
+      document.querySelectorAll('[data-pass-team]').forEach((btn) => {
+        btn.onclick = () => {
+          const teamId = btn.getAttribute('data-pass-team');
+          Net.sendAction({ type: 'PASS_PLAYER', teamId });
+        };
+      });
+
+      // Live Floating Reactions
+      document.querySelectorAll('[data-react-emoji]').forEach((btn) => {
+        btn.onclick = () => {
+          const emoji = btn.getAttribute('data-react-emoji');
+          Net.sendAction({ type: 'SEND_REACTION', emoji, sender: LocalUI.managerName || 'Fan' });
         };
       });
 
@@ -3206,6 +3705,7 @@
       document.querySelectorAll('[data-bring-live]').forEach((btn) => {
         btn.onclick = (e) => {
           e.stopPropagation();
+          LocalUI.playerDetailId = null;
           hostBringPlayerToStage(btn.getAttribute('data-bring-live'));
         };
       });
