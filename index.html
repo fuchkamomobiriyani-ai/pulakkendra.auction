@@ -243,16 +243,106 @@
     const AUTO_NEXT_SECONDS = 4;
 
     const FRANCHISES = [
-      { id: 'csk', name: 'Chennai Super Kings', short: 'CSK', primary: '#facc15', secondary: '#1d4ed8', emoji: '🦁' },
-      { id: 'mi', name: 'Mumbai Indians', short: 'MI', primary: '#2563eb', secondary: '#f59e0b', emoji: '🌀' },
-      { id: 'rcb', name: 'Royal Challengers Bengaluru', short: 'RCB', primary: '#dc2626', secondary: '#facc15', emoji: '👑' },
-      { id: 'kkr', name: 'Kolkata Knight Riders', short: 'KKR', primary: '#7c3aed', secondary: '#fbbf24', emoji: '⚔️' },
-      { id: 'srh', name: 'Sunrisers Hyderabad', short: 'SRH', primary: '#f97316', secondary: '#111827', emoji: '🦅' },
-      { id: 'rr', name: 'Rajasthan Royals', short: 'RR', primary: '#ec4899', secondary: '#1e3a8a', emoji: '💎' },
-      { id: 'dc', name: 'Delhi Capitals', short: 'DC', primary: '#3b82f6', secondary: '#ef4444', emoji: '🐯' },
-      { id: 'pbks', name: 'Punjab Kings', short: 'PBKS', primary: '#e11d48', secondary: '#cbd5e1', emoji: '🛡️' },
-      { id: 'gt', name: 'Gujarat Titans', short: 'GT', primary: '#0ea5e9', secondary: '#fbbf24', emoji: '⚡' },
-      { id: 'lsg', name: 'Lucknow Super Giants', short: 'LSG', primary: '#14b8a6', secondary: '#f97316', emoji: '🦅' },
+      {
+        id: 'csk',
+        name: 'Chennai Super Kings',
+        short: 'CSK',
+        primary: '#facc15',
+        secondary: '#1d4ed8',
+        emoji: '🦁',
+        wikiTitle: 'Chennai_Super_Kings',
+        logo: 'https://ssl.gstatic.com/onebox/media/sports/logos/optimized/5G8eFjkPKNalIgL2FOtovg_500x500.png',
+      },
+      {
+        id: 'mi',
+        name: 'Mumbai Indians',
+        short: 'MI',
+        primary: '#2563eb',
+        secondary: '#f59e0b',
+        emoji: '🌀',
+        wikiTitle: 'Mumbai_Indians',
+        logo: 'https://ssl.gstatic.com/onebox/media/sports/logos/optimized/HmiWb77BmJDs6sHvn77v_Q_500x500.png',
+      },
+      {
+        id: 'rcb',
+        name: 'Royal Challengers Bengaluru',
+        short: 'RCB',
+        primary: '#dc2626',
+        secondary: '#facc15',
+        emoji: '👑',
+        wikiTitle: 'Royal_Challengers_Bengaluru',
+        logo: 'https://ssl.gstatic.com/onebox/media/sports/logos/optimized/xUS54-BA0dFZPMtbCiHkzQ_500x500.png',
+      },
+      {
+        id: 'kkr',
+        name: 'Kolkata Knight Riders',
+        short: 'KKR',
+        primary: '#7c3aed',
+        secondary: '#fbbf24',
+        emoji: '⚔️',
+        wikiTitle: 'Kolkata_Knight_Riders',
+        logo: 'https://ssl.gstatic.com/onebox/media/sports/logos/optimized/bV4wF2dFs6IPc2BMtjgGZw_500x500.png',
+      },
+      {
+        id: 'srh',
+        name: 'Sunrisers Hyderabad',
+        short: 'SRH',
+        primary: '#f97316',
+        secondary: '#111827',
+        emoji: '🦅',
+        wikiTitle: 'Sunrisers_Hyderabad',
+        logo: 'https://ssl.gstatic.com/onebox/media/sports/logos/optimized/W0OCBYc05c5MFMrctF62kg_500x500.png',
+      },
+      {
+        id: 'rr',
+        name: 'Rajasthan Royals',
+        short: 'RR',
+        primary: '#ec4899',
+        secondary: '#1e3a8a',
+        emoji: '💎',
+        wikiTitle: 'Rajasthan_Royals',
+        logo: 'https://ssl.gstatic.com/onebox/media/sports/logos/optimized/GqIU6xhQAnCpy_Cbr2LZRA_500x500.png',
+      },
+      {
+        id: 'dc',
+        name: 'Delhi Capitals',
+        short: 'DC',
+        primary: '#3b82f6',
+        secondary: '#ef4444',
+        emoji: '🐯',
+        wikiTitle: 'Delhi_Capitals',
+        logo: 'https://ssl.gstatic.com/onebox/media/sports/logos/optimized/HzUX6_c8j7pwBCetmct2FQ_500x500.png',
+      },
+      {
+        id: 'pbks',
+        name: 'Punjab Kings',
+        short: 'PBKS',
+        primary: '#e11d48',
+        secondary: '#cbd5e1',
+        emoji: '🛡️',
+        wikiTitle: 'Punjab_Kings',
+        logo: 'https://ssl.gstatic.com/onebox/media/sports/logos/optimized/XUAb4iA3XozYbH_cXQCryQ_500x500.png',
+      },
+      {
+        id: 'gt',
+        name: 'Gujarat Titans',
+        short: 'GT',
+        primary: '#0ea5e9',
+        secondary: '#fbbf24',
+        emoji: '⚡',
+        wikiTitle: 'Gujarat_Titans',
+        logo: 'https://ssl.gstatic.com/onebox/media/sports/logos/optimized/aTE8G7q-OcAobWvDd6sizQ_500x500.png',
+      },
+      {
+        id: 'lsg',
+        name: 'Lucknow Super Giants',
+        short: 'LSG',
+        primary: '#14b8a6',
+        secondary: '#f97316',
+        emoji: '🦅',
+        wikiTitle: 'Lucknow_Super_Giants',
+        logo: 'https://ssl.gstatic.com/onebox/media/sports/logos/optimized/OqrL0ztLy13FBpvuF6GCBQ_500x500.png',
+      },
     ];
 
     const MQTT_BROKERS = [
@@ -602,7 +692,7 @@
       }
     }
 
-    function spawnFloatingReaction(emoji, sender = '', color = '#fbbf24') {
+    function spawnFloatingReaction(emoji, sender = '', color = '#fbbf24', teamId = null) {
       const layer = document.getElementById('reactions-layer');
       if (!layer) return;
       const el = document.createElement('div');
@@ -610,7 +700,7 @@
       el.style.left = `${12 + Math.random() * 76}vw`;
       el.innerHTML = `
         <div class="text-3xl sm:text-4xl drop-shadow-[0_4px_12px_rgba(0,0,0,0.85)]">${escapeHtml(emoji)}</div>
-        ${sender ? `<span class="mt-0.5 px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-slate-950/85 border" style="border-color:${escapeHtml(color)}; color:${escapeHtml(color)};">${escapeHtml(sender)}</span>` : ''}
+        ${sender ? `<span class="mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-slate-950/85 border" style="border-color:${escapeHtml(color)}; color:${escapeHtml(color)};">${teamId ? renderTeamLogoInline(teamId, 'w-3 h-3') : ''}${escapeHtml(sender)}</span>` : ''}
       `;
       layer.appendChild(el);
       setTimeout(() => el.remove(), 2700);
@@ -850,6 +940,88 @@
       return makeMonogramSvg(player.name);
     }
 
+    // ---------------- 7B. ORIGINAL IPL FRANCHISE LOGO RENDERER & FALLBACK ----------------
+    const TeamLogoFallbackMap = new Map();
+
+    function makeTeamShieldSvg(team) {
+      const t = team || { short: 'IPL', primary: '#f59e0b', secondary: '#1e293b' };
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+        <defs>
+          <linearGradient id="tg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="${t.primary}"/>
+            <stop offset="100%" stop-color="${t.secondary}"/>
+          </linearGradient>
+        </defs>
+        <path d="M50 6 L88 20 V52 C88 74 71 88 50 95 C29 88 12 74 12 52 V20 Z" fill="url(#tg)" stroke="#ffffff" stroke-opacity="0.4" stroke-width="3"/>
+        <text x="50" y="59" text-anchor="middle" fill="#ffffff" font-family="Arial,sans-serif" font-size="25" font-weight="900">${t.short}</text>
+      </svg>`;
+      return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
+    }
+
+    window.handleTeamLogoError = async function (img, teamId) {
+      if (!img) return;
+      const baseTeam = FRANCHISES.find((f) => f.id === teamId);
+      if (!baseTeam) return;
+      if (img.dataset.fallbackStage === 'wiki') {
+        img.onerror = null;
+        img.src = makeTeamShieldSvg(baseTeam);
+        return;
+      }
+      img.dataset.fallbackStage = 'wiki';
+      if (TeamLogoFallbackMap.has(teamId)) {
+        img.src = TeamLogoFallbackMap.get(teamId);
+        return;
+      }
+      try {
+        const res = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(baseTeam.wikiTitle)}`);
+        if (res.ok) {
+          const data = await res.json();
+          const url = data?.originalimage?.source || data?.thumbnail?.source;
+          if (url) {
+            TeamLogoFallbackMap.set(teamId, url);
+            img.src = url;
+            return;
+          }
+        }
+      } catch (_) {}
+      const shield = makeTeamShieldSvg(baseTeam);
+      TeamLogoFallbackMap.set(teamId, shield);
+      img.onerror = null;
+      img.src = shield;
+    };
+
+    function getTeamLogoUrl(teamOrId) {
+      const id = typeof teamOrId === 'string' ? teamOrId : teamOrId?.id;
+      const base = FRANCHISES.find((f) => f.id === id);
+      if (TeamLogoFallbackMap.has(id)) return TeamLogoFallbackMap.get(id);
+      return base?.logo || (typeof teamOrId === 'object' && teamOrId?.logo) || makeTeamShieldSvg(base);
+    }
+
+    function renderTeamLogo(team, boxClass = 'w-10 h-10', imgPad = 'p-1') {
+      if (!team) return '';
+      const base = FRANCHISES.find((f) => f.id === team.id) || team;
+      const src = getTeamLogoUrl(base);
+      return `
+        <span class="inline-flex items-center justify-center ${boxClass} rounded-xl overflow-hidden shrink-0" style="background:${base.primary}20; border:1px solid ${base.primary}66;">
+          <img
+            src="${escapeHtml(src)}"
+            alt="${escapeHtml(base.short)} Logo"
+            loading="lazy"
+            onerror="handleTeamLogoError(this,'${escapeHtml(base.id)}')"
+            class="w-full h-full object-contain ${imgPad} drop-shadow-[0_2px_6px_rgba(0,0,0,0.65)]"
+          />
+        </span>
+      `;
+    }
+
+    function renderTeamLogoInline(teamOrId, sizeClass = 'w-4 h-4') {
+      const id = typeof teamOrId === 'string' ? teamOrId : teamOrId?.id;
+      const base = FRANCHISES.find((f) => f.id === id);
+      if (!base) return '';
+      const src = getTeamLogoUrl(base);
+      return `<img src="${escapeHtml(src)}" alt="${escapeHtml(base.short)}" onerror="handleTeamLogoError(this,'${escapeHtml(base.id)}')" class="${sizeClass} object-contain shrink-0 drop-shadow" />`;
+    }
+
     // ---------------- 8. ROOM STATE FACTORY ----------------
     function createInitialRoomState(roomCode, hostName) {
       return {
@@ -1078,7 +1250,7 @@
 
       if (sub === 'react') {
         if (payload.senderId !== CLIENT_ID) {
-          spawnFloatingReaction(payload.emoji, payload.sender, payload.color);
+          spawnFloatingReaction(payload.emoji, payload.sender, payload.color, payload.teamId);
         }
         return;
       }
@@ -1143,6 +1315,7 @@
         id: 'c_' + Date.now() + '_' + generateId(4),
         senderId: CLIENT_ID,
         sender: LocalUI.myName || (LocalUI.isHost ? 'Host' : 'Manager'),
+        teamId: myTeam ? myTeam.id : null,
         teamShort: myTeam ? myTeam.short : (LocalUI.isHost ? 'HOST' : 'SPEC'),
         teamColor: myTeam ? myTeam.primary : '#38bdf8',
         text,
@@ -1749,7 +1922,8 @@
         return `
           <div class="flex flex-col ${isMe ? 'items-end' : 'items-start'}">
             <div class="flex items-center gap-1.5 mb-0.5 text-[10px]">
-              <span class="px-1.5 py-0.2 rounded font-black uppercase text-[9px]" style="background:${escapeHtml(m.teamColor)}28; color:${escapeHtml(m.teamColor)}; border:1px solid ${escapeHtml(m.teamColor)}55;">
+              <span class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded font-black uppercase text-[9px]" style="background:${escapeHtml(m.teamColor)}28; color:${escapeHtml(m.teamColor)}; border:1px solid ${escapeHtml(m.teamColor)}55;">
+                ${m.teamId ? renderTeamLogoInline(m.teamId, 'w-3 h-3') : ''}
                 ${escapeHtml(m.teamShort || 'SPEC')}
               </span>
               <span class="font-semibold text-slate-300">${escapeHtml(m.sender)}</span>
@@ -2035,7 +2209,8 @@
                     🔗 Invite Link
                   </button>
                   ${myTeam ? `
-                    <button data-release-team class="px-3 py-1.5 rounded-xl bg-rose-500/15 border border-rose-400/40 text-rose-300 text-xs font-bold hover:bg-rose-500/25">
+                    <button data-release-team class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 border border-rose-400/40 text-rose-300 text-xs font-bold hover:bg-rose-500/25">
+                      ${renderTeamLogoInline(myTeam, 'w-4 h-4')}
                       Release ${myTeam.short}
                     </button>
                   ` : ''}
@@ -2069,7 +2244,7 @@
                     type="button"
                     data-claim-team="${t.id}"
                     ${isLockedByOther ? 'disabled' : ''}
-                    class="relative text-left p-3 rounded-2xl border transition-all duration-200 ${
+                    class="group relative text-left p-3 rounded-2xl border transition-all duration-200 ${
                       isMine
                         ? 'ring-2 ring-amber-400 bg-amber-500/15 border-amber-400 scale-[1.01]'
                         : isLockedByOther
@@ -2078,9 +2253,9 @@
                     }"
                   >
                     <div class="flex items-center justify-between mb-1.5">
-                      <span class="w-9 h-9 rounded-xl flex items-center justify-center text-xl" style="background:${t.primary}26; border:1px solid ${t.primary}66;">
-                        ${t.emoji}
-                      </span>
+                      <div class="group-hover:scale-105 transition-transform">
+                        ${renderTeamLogo(t, 'w-11 h-11', 'p-1')}
+                      </div>
                       ${isMine
                         ? '<span class="px-1.5 py-0.5 rounded-md bg-amber-400 text-slate-950 text-[9px] font-black uppercase">YOURS</span>'
                         : isLockedByOther
@@ -2296,10 +2471,12 @@
                         <div class="animate-stamp px-6 py-2 rounded-2xl border-4 border-emerald-400 bg-emerald-950/90 shadow-2xl">
                           <div class="font-display text-5xl sm:text-6xl font-bold text-emerald-300 leading-none">🔨 SOLD!</div>
                         </div>
-                        <div class="mt-3 font-display text-2xl sm:text-3xl font-bold text-white">
-                          ${escapeHtml(RoomState.stageBanner.playerName)} → <span style="color:${wt?.primary || '#facc15'}">${wt?.emoji || ''} ${wt?.short || ''}</span>
+                        <div class="mt-3 flex items-center justify-center gap-2.5 flex-wrap font-display text-2xl sm:text-3xl font-bold text-white">
+                          <span>${escapeHtml(RoomState.stageBanner.playerName)} →</span>
+                          ${wt ? renderTeamLogo(wt, 'w-11 h-11', 'p-1') : ''}
+                          <span style="color:${wt?.primary || '#facc15'}">${wt?.short || ''}</span>
                         </div>
-                        <div class="font-display text-4xl font-bold text-amber-300">${formatINR(RoomState.stageBanner.price)}</div>
+                        <div class="font-display text-4xl font-bold text-amber-300 mt-0.5">${formatINR(RoomState.stageBanner.price)}</div>
                       `;
                     })() : `
                       <div class="animate-stamp px-6 py-2 rounded-2xl border-4 border-rose-500 bg-rose-950/90 shadow-2xl">
@@ -2416,7 +2593,7 @@
                           <div class="text-[9px] font-bold uppercase tracking-widest text-slate-400">LEADING FRANCHISE</div>
                           ${leadingTeam ? `
                             <div class="inline-flex items-center gap-1.5 mt-0.5 px-2.5 py-1 rounded-lg font-bold text-xs" style="background:${leadingTeam.primary}28; border:1px solid ${leadingTeam.primary}; color:#fff;">
-                              <span>${leadingTeam.emoji}</span>
+                              ${renderTeamLogoInline(leadingTeam, 'w-5 h-5')}
                               <span>${leadingTeam.short}</span>
                               <span class="text-[10px] text-slate-200 font-normal">(${escapeHtml(leadingTeam.managerName)})</span>
                             </div>
@@ -2428,10 +2605,11 @@
                       ${myTeam ? `
                         <div class="pt-2 border-t border-white/10">
                           <div class="flex flex-wrap items-center justify-between gap-1.5 mb-1.5 text-[10px]">
-                            <span class="px-2 py-0.5 rounded-md font-bold ${myTeam.squad.length >= MIN_SQUAD_SIZE ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/35' : 'bg-amber-500/15 text-amber-200 border border-amber-400/30'}">
+                            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold ${myTeam.squad.length >= MIN_SQUAD_SIZE ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/35' : 'bg-amber-500/15 text-amber-200 border border-amber-400/30'}">
+                              ${renderTeamLogoInline(myTeam, 'w-3.5 h-3.5')}
                               ${myTeam.squad.length >= MIN_SQUAD_SIZE
                                 ? `✓ 18+ Qualified (${myTeam.squad.length}/${MAX_SQUAD_SIZE})`
-                                : `📋 Min 18 Rule: ${myTeam.squad.length}/${MIN_SQUAD_SIZE} (Need ${MIN_SQUAD_SIZE - myTeam.squad.length})`}
+                                : `Min 18 Rule: ${myTeam.squad.length}/${MIN_SQUAD_SIZE} (Need ${MIN_SQUAD_SIZE - myTeam.squad.length})`}
                             </span>
                             <span class="text-slate-300">
                               Purse: <strong class="text-white">${formatINR(myTeam.purse)}</strong> • Max Bid: <strong class="text-amber-300">${formatINR(myMin18 ? myMin18.maxAllowedBid : myTeam.purse)}</strong>
@@ -2442,15 +2620,16 @@
                               type="button"
                               data-bid-team="${myTeam.id}"
                               ${myCanBid ? '' : 'disabled'}
-                              class="flex-1 py-2 px-3 rounded-xl font-display text-lg font-bold uppercase tracking-wider transition ${
+                              class="flex-1 py-2 px-3 rounded-xl font-display text-lg font-bold uppercase tracking-wider transition inline-flex items-center justify-center gap-2 ${
                                 myCanBid
                                   ? 'paddle-btn-glow bg-gradient-to-r from-amber-400 via-yellow-300 to-amber-400 text-slate-950 hover:brightness-110 active:scale-[0.98]'
                                   : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
                               }"
                             >
-                              ${myCanBid
-                                ? `✋ ${myTeam.short} BID ${formatINR(nextRequiredBid)} ${leadingTeam ? `(+${formatINR(getNextIncrement(RoomState.currentBid))})` : '(BASE)'}`
-                                : myBlockReason || 'WAIT'}
+                              ${renderTeamLogoInline(myTeam, 'w-5 h-5')}
+                              <span>${myCanBid
+                                ? `${myTeam.short} BID ${formatINR(nextRequiredBid)} ${leadingTeam ? `(+${formatINR(getNextIncrement(RoomState.currentBid))})` : '(BASE)'}`
+                                : myBlockReason || 'WAIT'}</span>
                             </button>
                             <button
                               type="button"
@@ -2592,9 +2771,7 @@
                       }"
                     >
                       <div class="flex items-center gap-2 min-w-0">
-                        <div class="w-8 h-8 rounded-lg flex items-center justify-center text-base shrink-0" style="background:${t.primary}30; border:1px solid ${t.primary}66;">
-                          ${t.emoji}
-                        </div>
+                        ${renderTeamLogo(t, 'w-9 h-9', 'p-0.5')}
                         <div class="min-w-0">
                           <div class="flex items-center gap-1">
                             <span class="font-display text-sm font-bold text-white">${t.short}</span>
@@ -2700,7 +2877,7 @@
                     ? 'bg-amber-500/20 border-amber-400 text-amber-200'
                     : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-600'
                 }">
-                  <span>${t.emoji}</span>
+                  ${renderTeamLogoInline(t, 'w-5 h-5')}
                   <span>${t.short}</span>
                   <span class="text-[10px] opacity-80">(${t.squad.length})</span>
                 </button>
@@ -2709,9 +2886,12 @@
 
             ${selectedTeam ? `
               <div class="p-3 rounded-xl bg-slate-900/80 border border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div class="font-display text-2xl font-bold text-white leading-none">${selectedTeam.emoji} ${selectedTeam.name}</div>
-                  <div class="text-xs text-slate-400 mt-0.5">Manager: <strong class="text-slate-200">${escapeHtml(selectedTeam.managerName)}</strong> • BAT:${rc.BAT} • AR:${rc.AR} • WK:${rc.WK} • BWL:${rc.BWL} • ✈️ OS:${rc.OS}/${MAX_OVERSEAS}</div>
+                <div class="flex items-center gap-3">
+                  ${renderTeamLogo(selectedTeam, 'w-12 h-12', 'p-1')}
+                  <div>
+                    <div class="font-display text-2xl font-bold text-white leading-none">${selectedTeam.name}</div>
+                    <div class="text-xs text-slate-400 mt-0.5">Manager: <strong class="text-slate-200">${escapeHtml(selectedTeam.managerName)}</strong> • BAT:${rc.BAT} • AR:${rc.AR} • WK:${rc.WK} • BWL:${rc.BWL} • ✈️ OS:${rc.OS}/${MAX_OVERSEAS}</div>
+                  </div>
                 </div>
                 <div class="text-right">
                   <div class="font-display text-2xl font-bold text-amber-300 leading-none">${formatINR(selectedTeam.purse)} LEFT</div>
@@ -2835,15 +3015,15 @@
               const met18 = t.squad.length >= MIN_SQUAD_SIZE;
               return `
                 <div class="glass-card rounded-2xl p-4">
-                  <div class="flex items-center justify-between pb-2 mb-2 border-b border-slate-800">
-                    <div>
-                      <div class="font-display text-2xl font-bold text-white leading-none">${t.emoji} ${t.name}</div>
-                      <div class="text-[11px] text-slate-400">Manager: ${escapeHtml(t.managerName)}</div>
+                  <div class="flex items-center justify-between pb-2 mb-2 border-b border-slate-800 gap-2">
+                    <div class="flex items-center gap-2.5 min-w-0">
+                      ${renderTeamLogo(t, 'w-11 h-11', 'p-1')}
+                      <div class="min-w-0">
+                        <div class="font-display text-2xl font-bold text-white leading-none truncate">${t.name}</div>
+                        <div class="text-[11px] text-slate-400">Manager: ${escapeHtml(t.managerName)}</div>
+                      </div>
                     </div>
-                    <div class="text-right">
-                      <div class="font-display text-xl font-bold text-amber-300">${formatINR(t.purse)} left</div>
-                      <div class="text-[10px] font-bold ${met18 ? 'text-emerald-400' : 'text-rose-400'}">
-                        ${met18 ? `✓ Qualified (${t.squad.length} players)` : `⚠ Below 18 (${t.squad.length}/${MIN_SQUAD_SIZE})`}
+                    <div class="text-right shrink-0">
                       </div>
                     </div>
                   </div>
@@ -3231,8 +3411,9 @@
             senderId: CLIENT_ID,
             sender: myTeam ? myTeam.short : LocalUI.myName,
             color: myTeam ? myTeam.primary : '#fbbf24',
+            teamId: myTeam ? myTeam.id : null,
           };
-          spawnFloatingReaction(payload.emoji, payload.sender, payload.color);
+          spawnFloatingReaction(payload.emoji, payload.sender, payload.color, payload.teamId);
           publishMessage('react', payload, false);
           return;
         }
